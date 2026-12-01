@@ -14,6 +14,7 @@ from routers.industry_router import router as industry_router
 from routers.country_router import router as country_router
 from routers.purpose_router import router as purpose_router
 from routers.ai_router import router as ai_router
+from routers.voice_router import router as voice_router
 from routers.project_router import router as project_router
 from routers.analysis_router import router as analysis_router
 from routers.auth_router import router as auth_router
@@ -151,6 +152,7 @@ app.include_router(industry_router)
 app.include_router(country_router)
 app.include_router(purpose_router)
 app.include_router(ai_router)
+app.include_router(voice_router)
 app.include_router(project_router)
 app.include_router(analysis_router)
 app.include_router(auth_router)
