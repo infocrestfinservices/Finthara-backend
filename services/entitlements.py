@@ -95,6 +95,18 @@ def plan_spec(plan: str) -> dict:
     return PLANS.get((plan or "").strip().lower()) or PLANS[FREE_PLAN]
 
 
+# ── Staff ──────────────────────────────────────────────────────────────────────────────
+# Admin accounts (users.is_admin — granted with grant_admin.py or by a super admin) need no
+# plan: they generate, regenerate and download without limit, and get a team. Their stored
+# plan is left alone, so the admin dashboard's plan counts still show what was paid for.
+ADMIN_SEATS = 3
+
+
+def unlimited(user) -> bool:
+    """True when no plan check applies: the beta-wide UNLOCK_ALL switch, or an admin."""
+    return bool(settings.UNLOCK_ALL or getattr(user, "is_admin", False))
+
+
 # ── Extra team seats ───────────────────────────────────────────────────────────────────────
 # Bought one at a time from the Team tab: SEAT_PRICE (+ GST) for SEAT_DAYS, on any plan that
 # includes a team (Consultant & CA, monthly or yearly — priced per month either way).
@@ -116,6 +128,8 @@ def seat_limit(user, db=None) -> int:
     seats, plus active paid seats when the plan includes a team at all. Without `db` only
     the plan's seats are known."""
     base = plan_spec(effective_plan(user)).get("seats", 1)
+    if getattr(user, "is_admin", False):
+        base = max(base, ADMIN_SEATS)
     if db is None or base <= 1:
         return base
     return base + len(active_extra_seats(db, user))
@@ -238,6 +252,13 @@ def credit_reports_used(db, user) -> int:
 
 def entitlements(db, user) -> dict:
     """Everything the UI needs to show a plan and a remaining allowance."""
+    if getattr(user, "is_admin", False):
+        return {
+            "plan": "admin", "label": "Admin (unlimited)", "period": "free",
+            "expires_at": None, "report_credits": credits(user), "free_regenerations": None,
+            "cycle_ends_at": None, "exports": sorted(_ALL_EXPORTS),
+            "reports_limit": None, "reports_used": reports_used(db, user), "reports_left": None,
+        }
     plan = effective_plan(user)
     spec = plan_spec(plan)
     left_credits = credits(user)
@@ -287,7 +308,7 @@ def _already_paid_for(db, project_id) -> bool:
 def _decide(db, user, project_id) -> tuple[bool, str, bool]:
     """(allowed, why not, needs a credit). The single decision both may_generate (a
     read-only check) and claim_generation (which spends) are built on."""
-    if settings.UNLOCK_ALL:
+    if unlimited(user):
         return True, "", False
     if _already_paid_for(db, project_id):
         return True, "", False
@@ -356,7 +377,7 @@ REGEN_PRICE = 50
 
 
 def regenerations_included(user) -> int | None:
-    if settings.UNLOCK_ALL:
+    if unlimited(user):
         return None
     return plan_spec(effective_plan(user)).get("free_regenerations")
 
@@ -400,7 +421,7 @@ def record_regeneration(db, user, project) -> None:
 
 def may_export(user, kind: str) -> tuple[bool, str]:
     """(allowed, why not) for a download format: 'pdf', 'word' or 'excel'."""
-    if settings.UNLOCK_ALL:
+    if unlimited(user):
         return True, ""
     plan = effective_plan(user)
     spec = plan_spec(plan)
