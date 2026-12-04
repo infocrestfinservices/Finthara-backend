@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     # Cover artwork generated per project. Falls back to dall-e-3, then to the bundled
     # industry photograph, so an unavailable model never breaks a report.
     OPENAI_IMAGE_MODEL: str = "gpt-image-1"
+    # Voice input in the report chat (routers/voice_router.py). Needs OPENAI_API_KEY; set
+    # VOICE_TRANSCRIBE=false to send everyone back to the browser's own speech recognition.
+    VOICE_TRANSCRIBE: bool = True
+    OPENAI_TRANSCRIBE_MODEL: str = "gpt-4o-transcribe"
     _OPENAI_BASE = "https://api.openai.com/v1"
 
     @property
@@ -92,6 +96,8 @@ class Settings(BaseSettings):
     COMPANY_NAME: str = "Finthara AI"
     COMPANY_ADDRESS: str = ""
     COMPANY_EMAIL: str = "support@finthara.com"
+    # Inbox that receives the footer "Feedback" form responses (the super admin's).
+    FEEDBACK_EMAIL: str = "mantri.yash2003@gmail.com"
     COMPANY_STATE: str = ""
     # Empty = NOT registered for GST. That is not a cosmetic difference: an unregistered
     # business must not charge GST and must not issue a "Tax Invoice" — it issues a Bill of

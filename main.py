@@ -14,6 +14,7 @@ from routers.industry_router import router as industry_router
 from routers.country_router import router as country_router
 from routers.purpose_router import router as purpose_router
 from routers.ai_router import router as ai_router
+from routers.voice_router import router as voice_router
 from routers.project_router import router as project_router
 from routers.analysis_router import router as analysis_router
 from routers.auth_router import router as auth_router
@@ -27,6 +28,7 @@ from routers.invoice_router import router as invoice_router
 from routers.profile_router import router as profile_router
 from routers.team_router import router as team_router
 from routers.contact_router import router as contact_router
+from routers.feedback_router import router as feedback_router, admin_router as feedback_admin_router
 from routers.blog_router import public as blog_router, admin as blog_admin_router, seed_blog_posts
 from routers.engine_test_router import router as engine_test_router  # dev only
 from routers.real_estate_router import router as real_estate_router  # switch status only
@@ -53,6 +55,8 @@ from models.generation_job_model import GenerationJob  # noqa: F401
 
 # Blog posts and images (blog_router imports these too; listed here for the same reason).
 from models.blog_model import BlogPost, BlogImage  # noqa: F401
+# Feedback form responses (super admin → Feedback tab).
+from models.feedback_model import Feedback  # noqa: F401
 
 # Create all database tables on startup (Neon / Supabase Fix)
 Base.metadata.create_all(bind=engine)
@@ -149,6 +153,7 @@ app.include_router(industry_router)
 app.include_router(country_router)
 app.include_router(purpose_router)
 app.include_router(ai_router)
+app.include_router(voice_router)
 app.include_router(project_router)
 app.include_router(analysis_router)
 app.include_router(auth_router)
@@ -162,6 +167,8 @@ app.include_router(invoice_router)
 app.include_router(profile_router)
 app.include_router(team_router)
 app.include_router(contact_router)
+app.include_router(feedback_router)
+app.include_router(feedback_admin_router)
 app.include_router(blog_router)
 app.include_router(blog_admin_router)
 # Real Estate switch status (GET /real-estate/status -> {"enabled": false} unless the
