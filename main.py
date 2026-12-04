@@ -29,6 +29,7 @@ from routers.team_router import router as team_router
 from routers.contact_router import router as contact_router
 from routers.blog_router import public as blog_router, admin as blog_admin_router, seed_blog_posts
 from routers.engine_test_router import router as engine_test_router  # dev only
+from routers.real_estate_router import router as real_estate_router  # switch status only
 
 IS_PRODUCTION = settings.ENV.strip().lower() == "production"
 
@@ -163,6 +164,9 @@ app.include_router(team_router)
 app.include_router(contact_router)
 app.include_router(blog_router)
 app.include_router(blog_admin_router)
+# Real Estate switch status (GET /real-estate/status -> {"enabled": false} unless the
+# backend's REAL_ESTATE_ENABLED is on). Read-only; changes nothing else.
+app.include_router(real_estate_router)
 
 if not IS_PRODUCTION:
     app.include_router(engine_test_router)

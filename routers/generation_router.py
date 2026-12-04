@@ -265,6 +265,14 @@ def _resolve_template(purpose_key: str, answers: dict, industry: str = None,
     fpurpose, ftmpl = _feasibility_template(app_purpose, currency)
     if ftmpl:
         return fpurpose, ftmpl
+    # Real Estate (Residential, 60-month model) chosen as a Bank Loan industry. Only when the
+    # backend switch REAL_ESTATE_ENABLED is ON *and* the user clicked the Real Estate card
+    # (answers carry real_estate_model) *and* the client is a developer, not a contractor.
+    # With the switch OFF this always returns (None, None) and nothing below changes.
+    from services import real_estate_bank_loan as _rebl
+    repurpose, retmpl = _rebl.template_for(answers, app_purpose)
+    if retmpl:
+        return repurpose, retmpl
     # INDUSTRY first, then purpose. The industry workbooks are the ones we generate and
     # have validated end-to-end (revenue = the industry's own driver, margin-based cost
     # of sales, sane ratios). The third-party purpose workbooks (grant / VC / angel) are
@@ -440,6 +448,11 @@ def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
     sheet is laid out differently; with no template given it runs, preserving the original
     behaviour for callers that have already established the family.
     """
+    from services import real_estate_bank_loan as _rebl
+    if _rebl.is_real_estate(template):
+        # The Real Estate workbook is filled from real_estate_reconcile, not from Sheet!Cell
+        # answers; the CMA chain below must never touch it.
+        return answers
     if str((template or {}).get("id") or "").startswith("feasibility_study_all_industries_"):
         # The Feasibility Study workbook has its own guard; the CMA chain below never sees it.
         from services.feasibility_reconcile import reconcile_feasibility
@@ -912,6 +925,21 @@ def review_answers(project: Project = Depends(get_owned_project),
     purpose_key = resolve_purpose(project.purpose, project.financial_format)
     tpurpose, template = _resolve_template(purpose_key, answers, project.industry,
                                            project.purpose, project.currency)
+    from services import real_estate_bank_loan as _rebl
+    if _rebl.is_real_estate(template):
+        # Real Estate: its inputs are plain keys reconciled by real_estate_reconcile, not
+        # Sheet!Cell answers, so it lists them itself. Only reached with the switch ON.
+        return {
+            "project": {
+                "title": project.title, "industry": project.industry,
+                "currency": project.currency, "promoter_name": project.promoter_name,
+                "project_cost": project.project_cost, "own_contribution": project.own_contribution,
+                "loan_amount": project.loan_amount,
+            },
+            "template": {"id": template["id"], "label": template.get("label")},
+            "instructions": answers.get(_INSTRUCTIONS_KEY, ""),
+            "fields": _rebl.review_fields(answers, project),
+        }
     if template and _reconcile_on_read(template):
         answers = _reconcile_all(answers, project, template)
     labels, types, options = {}, {}, {}
@@ -1113,11 +1141,21 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         else:
             answers.pop(_INSTRUCTIONS_KEY, None)
 
+    # Real Estate (switch ON + Real Estate card only): check its inputs and the calculation
+    # engine BEFORE any AI call, so an incomplete project costs nothing. Raises 409.
+    from services import real_estate_bank_loan as _rebl
+    _re_check = _resolve_template(purpose_key, answers, project.industry, project.purpose,
+                                  project.currency)[1]
+    if _rebl.is_real_estate(_re_check):
+        _rebl.require_ready(answers, project)
+
     # Reuse the cached market/feasibility/SWOT analysis on a plain regeneration; a refresh
     # (re-ask the AI) or the first run rebuilds it. Saves 3 of a regeneration's ~4 LLM calls.
     _p(12, "Researching your market and industry")
-    agent_context = _build_agent_context(project, purpose_key, answers,
-                                         refresh=req.refresh_inputs)
+    # Real Estate (switch ON + card only): the three agents' text is not used by its Word
+    # report (services/real_estate_word.py), so they are not called at all (27 Nov 2026).
+    agent_context = "" if _rebl.is_real_estate(_re_check) else _build_agent_context(
+        project, purpose_key, answers, refresh=req.refresh_inputs)
     _p(45, "Building the financial model")
 
     # What the user asked for in their own words. Deliberately NOT merged into
@@ -1161,6 +1199,20 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
     key_assumptions = None
     recalc = None
     real_kpis = None
+    # Real Estate: its own deterministic track (reconcile -> fill -> LibreOffice -> read),
+    # no AI cell filling. The template is set aside while the CMA track below runs, so that
+    # track is skipped entirely, and put back right after it. Only reached with the switch ON.
+    _re_track = None
+    _re_hidden_template = None
+    if _rebl.is_real_estate(template):
+        _re_track = _rebl.build_model(answers, project, prog=_p)
+        derived_kpis = _re_track["derived_kpis"]
+        consistency = _re_track["consistency"]
+        excel_summary = _re_track["excel_summary"]
+        statement_tables = _re_track["statement_tables"]
+        key_assumptions = _re_track["key_assumptions"]
+        answers[_FILLED_TEMPLATE_KEY] = template["id"]
+        _re_hidden_template, template = template, None
     # Only AI-fill a template when its sample workbook still exists on disk. If the
     # samples were removed, skip the template track entirely and let the
     # deterministic formula-driven model (build_model_excel) be the output.
@@ -1303,6 +1355,8 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
             except Exception:
                 logger.warning("generate: server recalc/analysis failed; using input-derived KPIs",
                                exc_info=True)
+    if _re_hidden_template is not None:     # Real Estate: put its template back
+        template = _re_hidden_template
 
     _persist_answers(db, project, answers)
 
@@ -1334,13 +1388,19 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         tier = verdict_tier(real_kpis)
         if tier:
             verdict_info = f"{tier[0]} — {tier[1]}."
+    if _re_track is not None and _re_track.get("verdict_info"):
+        # Real Estate is judged on loan cover, not DSCR (real_estate_report.bank_verdict).
+        verdict_info = _re_track["verdict_info"]
 
     sample_blueprint = build_blueprint_text(purpose_key) or ""
     # The user's requirements are passed as their OWN prompt block, not folded into
     # agent_context: that block is presented to the model as "supporting analysis ... do
     # not contradict" and is truncated to 4000 chars, so a request buried in it lost to
     # the hard output rules and the report came back identical.
-    if req.excel_only:
+    # Real Estate (Bank Loan -> Real Estate card, switch ON only): its Word report is built
+    # from the workbook by services/real_estate_word.py, so the CMA narrative call is
+    # skipped for it exactly as on a workbook-only run (agreed 27 Nov 2026).
+    if req.excel_only or _re_track is not None:
         # The written report is the ONE expensive call in this pipeline — minutes of
         # reasoning on the heavy model — and the Excel workbook does not use a word of it:
         # every figure there comes from the input cells and the sheet's own formulas. So
@@ -1353,6 +1413,8 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         model = {"narrative": {}, "kpis": [], "sheets": []}
         logger.info("generate: project=%s excel_only — narrative skipped, no heavy call",
                     project.id)
+        if _re_track is not None and not req.excel_only:
+            model["word_report"] = True     # the Real Estate report needs no narrative call
     else:
         try:
             model = generate_financial_model(_project_dict(project, answers), purpose_key,
@@ -1374,6 +1436,8 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
     try:
         from services.report_annex_service import build_annex_cell_answers
         swot_md = agent_context.split("SWOT:", 1)[1] if "SWOT:" in agent_context else None
+        if _rebl.is_real_estate(_re_check):
+            swot_md = ""        # Real Estate: no SWOT, and never a SWOT call from the annex
         if swot_md and "\n\nVERIFIED" in swot_md:
             swot_md = swot_md.split("\n\nVERIFIED", 1)[0]
         # The market-research and feasibility agents already run for every report, but
@@ -1419,6 +1483,9 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         model["statement_tables"] = statement_tables
     if key_assumptions:
         model["key_assumptions"] = key_assumptions
+    if _re_track is not None:
+        # Real Estate extras: the 60-month cash table, loan cover, verdicts, notes.
+        model["real_estate"] = _re_track["real_estate"]
 
     # Where the market and industry content came from. Skipped for excel_only, which asks
     # for the workbook alone and pays for no prose. Never fatal — a report without a
@@ -1554,6 +1621,13 @@ def _build_excel_file(db: Session, project: Project) -> tuple:
     purpose_key = resolve_purpose(project.purpose, project.financial_format)
     answers = _stored_answers(db, project)
 
+    # Real Estate (switch ON + Real Estate card only): always its own 60-month workbook,
+    # filled from real_estate_reconcile -- never the CMA or short workbook.
+    from services import real_estate_bank_loan as _rebl
+    if _rebl.is_real_estate(_resolve_template(purpose_key, answers, project.industry,
+                                              project.purpose, project.currency)[1]):
+        return _rebl.excel_file(answers, project, _slug(project.title))
+
     # The short format is a different DELIVERABLE, not a different model: the two-sheet
     # workbook is written from the same stored figures the full one is, so a client who
     # later asks for the long report finds the same numbers, not a second opinion.
@@ -1661,6 +1735,12 @@ def _build_word_report(project: Project, db: Session, cover_art: bool = True):
         data = fill_docx(template_path(tpurpose, template["id"]), ctx)
         return data, f"{_slug(project.title)}_{template['id']}"
     model = _load_model(project)
+    from services import real_estate_bank_loan as _rebl
+    if _rebl.is_real_estate(template) and _is_short(project):
+        # Real Estate: its own overview, from the workbook (services/real_estate_word.py).
+        _re_pd = _project_dict(project, answers)
+        _re_pd["no_cover_art"] = not cover_art
+        return (_rebl.word_report(model, _re_pd, short=True), f"{_slug(project.title)}_overview")
 
     # Three pages instead of fifty, for a client who is still deciding whether to do this
     # at all. Same stored model — see the note on the short workbook above.
@@ -1737,6 +1817,9 @@ def _build_word_report(project: Project, db: Session, cover_art: bool = True):
     pdict["branding"] = _branding(db, project)      # logo bytes + brand colour
     pdict["section_inserts"] = _section_inserts(answers)
     pdict["no_cover_art"] = not cover_art
+    if _rebl.is_real_estate(template):
+        # Real Estate: its own report, from the workbook (services/real_estate_word.py).
+        return _rebl.word_report(model, pdict), f"{_slug(project.title)}_real_estate"
     data = build_word(model, purpose_key, pdict)
     return data, f"{_slug(project.title)}_{purpose_key}"
 
