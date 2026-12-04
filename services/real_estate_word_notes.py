@@ -327,4 +327,12 @@ SECTION_NOTES = {
                       "Finthara default; worth confirming before the report is submitted.")]),
     "charts": ("How to read this table: each chart shows one part of the story told by the "
                "statements; the reading column gives the figure to take away from it.", []),
+    "swot": ("How to read these tables: strengths and weaknesses come from the project's own "
+             "figures and the bank verdict; opportunities and threats are general to a project "
+             "of this kind. Any point that depends on the local market is marked “to be "
+             "verified” and must be checked on the ground.",
+             [("Strengths and weaknesses", "inside the project — its cost, funding, profit "
+               "and loan cover."),
+              ("Opportunities and threats", "outside the project — demand, prices, rents, "
+               "competing supply and approvals.")]),
 }

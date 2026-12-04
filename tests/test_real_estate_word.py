@@ -32,6 +32,41 @@ def _text(data: bytes) -> str:
     return "\n".join(parts)
 
 
+def _kind(prompt: str) -> str:
+    for kind, mark in (("exec_summary", "EXECUTIVE SUMMARY"), ("business_model", "BUSINESS MODEL"),
+                       ("market", "MARKET AND DEMAND"), ("feasibility", "FEASIBILITY ASSESSMENT"),
+                       ("swot", "SWOT ANALYSIS")):
+        if mark in prompt:
+            return kind
+    raise AssertionError("unknown prompt")
+
+
+def _fake_answer(prompt: str, title: str) -> str:
+    """What a model might write: mostly from the fact sheet, plus invented lines the guard
+    must remove."""
+    kind = _kind(prompt)
+    bad = ("According to a recent survey, demand in the city grew 18% a year. "
+           "Nearby, the Sunrise Towers project by Kumar Builders sells at ₹7,500 per sq ft.")
+    good = (f"{title} is a real estate project described in the fact sheet. The figures in "
+            f"this report come from the recalculated model. The lender should read the bank "
+            f"verdict together with the loan cover. Prices of similar projects nearby must be "
+            f"checked (to be verified). Land title and approvals must be confirmed (to be "
+            f"verified). The promoter's past projects must be confirmed (to be verified).")
+    if kind == "swot":
+        pt = ["The figures come from the project's own model.", "Approvals are pending (to be verified)."]
+        return json.dumps({"strengths": pt, "weaknesses": pt + ["Kumar Builders sells cheaper."],
+                           "opportunities": pt, "threats": pt})
+    if kind == "exec_summary":
+        return "Rexecmarker. " + good + " " + bad
+    if kind == "business_model":
+        return "Rbmmarker. " + good
+    if kind == "market":
+        return good + " " + bad + "\n\n## Points to verify\n- Prices nearby (to be verified)\n" \
+               "- Sales speed of similar projects (to be verified)"
+    return ("## Technical feasibility\n" + good + "\n## Financial feasibility\n" + good
+            + "\n## Overall view\nThe view agrees with the bank verdict.")
+
+
 class _Base:
     """Mixed into a copy of each segment's generation test (which sets up the stubbed
     database, the tripwire and the recalculated sample)."""
@@ -67,27 +102,43 @@ class _Base:
         self.assertEqual(self.llm_calls, [])
 
     def test_only_the_agents_the_report_uses_are_called(self):
-        """Market research, feasibility and SWOT are not used by the Real Estate report,
-        so none of them may run -- not even the annex's own SWOT fallback."""
+        """The CMA's market / feasibility / SWOT / business-model / summary agents never run
+        for Real Estate -- not even the annex's own SWOT fallback. Its own five data-only
+        writers (services/real_estate_ai.py) run ONCE, on the first long download."""
         import agents.business_model_agent as bma
         import agents.references_agent as ra
         import agents.swot_agent as sa
-        calls = []
+        from services import real_estate_ai as ai
+        calls, writers = [], []
         self.g._build_agent_context = lambda *a, **k: calls.append("market+feasibility+swot") or ""
         sa.swot_agent = self.g.swot_agent = lambda **k: calls.append("swot") or ""
         ra.references_agent = lambda *a, **k: calls.append("references") or None
         bma.business_model_agent = lambda *a, **k: calls.append("business_model") or None
         bma.exec_summary_agent = lambda *a, **k: calls.append("exec_summary") or None
+        ai._ask = lambda p: writers.append(_kind(p)) or _fake_answer(p, self.project.title)
         req = self.g.GenerateRequest(excel_only=False, purpose_answers=self.MOD.answers())
         self.g._run_generation(self.db, self.project, req)
-        for fmt in ("long", "short"):
+        texts = {}
+        for fmt in ("long", "short", "long"):
             self.project.report_format = fmt
             self.db.commit()
-            self.g._build_word_report(self.project, self.db, cover_art=False)
-        self.assertNotIn("market+feasibility+swot", calls)
-        self.assertNotIn("swot", calls)
-        self.assertLessEqual(set(calls), {"references", "business_model", "exec_summary"})
+            data, _ = self.g._build_word_report(self.project, self.db, cover_art=False)
+            texts[fmt] = _text(data)
+        self.assertEqual(set(calls), {"references"})
+        self.assertEqual(sorted(writers), sorted(ai.SECTIONS))      # five, once
         self.assertEqual(self.llm_calls, [])
+        long_ = texts["long"]
+        for head in ("Market and Demand", "Feasibility Assessment", "SWOT Analysis",
+                     "Technical feasibility", "Points to verify", "(to be verified)",
+                     "Strengths | Weaknesses", "no outside market data is used"):
+            self.assertIn(head, long_)
+        self.assertIn("Rexecmarker", long_)
+        self.assertIn("Rbmmarker", long_)
+        for invented in ("Sunrise", "Kumar", "survey", "18%", "₹7,500 per sq ft"):
+            self.assertNotIn(invented, long_)
+        self.assertNotIn("Market and Demand", texts["short"])
+        model = json.loads(self.project.report.financial_model)
+        self.assertEqual(set(model["re_ai"]), set(ai.SECTIONS))
 
 
 @unittest.skipUnless(os.path.isfile(tr.RECALC), "set RE_RECALC_SAMPLE")

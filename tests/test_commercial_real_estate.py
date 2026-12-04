@@ -6,6 +6,7 @@ already calculated by Excel: point CO_RECALC_SAMPLE at one (they are skipped wit
 
 import datetime as dt
 import io
+import importlib
 import json
 import os
 import shutil
@@ -314,6 +315,8 @@ class CommercialGenerationTests(unittest.TestCase):
                 (agents.business_model_agent, "business_model_agent", lambda *a, **k: None),
                 (agents.business_model_agent, "exec_summary_agent", lambda *a, **k: None),
                 (agents.references_agent, "references_agent", lambda *a, **k: None),
+                (importlib.import_module("services.real_estate_ai"), "_ask",
+                 lambda *a, **k: ""),        # Part B writers: no model call in a test
                 (excel_cache, "_DIR", self.cache_dir)):
             self.saved.append((obj, name, getattr(obj, name)))
             setattr(obj, name, value)

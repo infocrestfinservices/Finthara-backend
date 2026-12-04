@@ -1782,7 +1782,15 @@ def _build_word_report(project: Project, db: Session, cover_art: bool = True):
     # Analysis, Loan Assessment); that is what the "Write the Word report too" toggle buys.
     exec_words = len(str(narrative.get("Executive Summary") or "").split())
     exec_needed = exec_words < EXEC_MIN_WORDS
-    if not model.get("references") or not narrative.get("Business Model") or exec_needed:
+    # Real Estate writes its own sections from the project's data only, once, and saves
+    # them (services/real_estate_ai.py); the CMA writers below never run for it.
+    _re_word = _rebl.is_real_estate(template)
+    if _re_word and _rebl.fill_ai_sections(model, _project_dict(project, answers)) \
+            and project.report:
+        project.report.financial_model = json.dumps(model)
+        db.commit()
+    if not _re_word and (not model.get("references") or not narrative.get("Business Model")
+                         or exec_needed):
         pd = _project_dict(project, answers)
         try:
             if not narrative.get("Business Model"):

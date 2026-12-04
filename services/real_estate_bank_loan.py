@@ -412,6 +412,29 @@ def word_report(model: dict, project: dict, short: bool = False) -> bytes:
     return rew.build(model, project, short=short)
 
 
+def fill_ai_sections(model: dict, project: dict) -> bool:
+    """Part B: the written sections of the long Word report (services/real_estate_ai.py --
+    data-only, guarded), plus the References when generation could not write them. Runs
+    once per stored model; True when the model changed and must be saved."""
+    from services import real_estate_ai as ai
+    changed = False
+    try:
+        changed = ai.fill(model, project)
+    except Exception:
+        logger.warning("real estate: written sections failed", exc_info=True)
+    if not model.get("references") and not model.get("re_references_tried"):
+        model["re_references_tried"] = True          # one attempt per stored model
+        changed = True
+        try:
+            from agents.references_agent import references_agent
+            refs = references_agent(project)
+            if refs:
+                model["references"] = refs
+        except Exception:
+            logger.warning("real estate: references not written", exc_info=True)
+    return changed
+
+
 def excel_file(answers: dict, project, slug: str) -> tuple:
     """(bytes, filename, media) for the Excel download: the recalculated Residential
     workbook (the filled one when LibreOffice is unavailable; Excel recomputes on open)."""

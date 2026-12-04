@@ -15,8 +15,9 @@ CMA report is untouched.
 Agreed 27 Nov 2026:
   * Part A (this file): every section is written from the recalculated workbook's own
     figures and the promoter's own answers -- no AI writes any of it. The only model-written
-    prose is what the Word download already fills (Executive Summary, Business Model,
-    References); Part B (Market, Feasibility, SWOT) comes later, after the user's OK;
+    prose is the Part B sections (Executive Summary, Business Model, Market and Demand,
+    Feasibility Assessment, SWOT -- services/real_estate_ai.py, data-only and guarded) and
+    the References; a Part B section that was not written is simply left out;
   * the Word report is YEAR-WISE only; the 60-month table stays in the Excel workbook;
   * the verdict is the Real Estate one (model["real_estate"]["verdict"]);
   * limitations are each segment's TRUE ones (Residential: the template's 4 quirks);
@@ -1303,6 +1304,40 @@ def _scenario(doc, model, numbering):
 
 
 # ── composition ───────────────────────────────────────────────────────────────
+AI_NOTE = ("Written with AI from the promoter's answers and the model's own figures only — "
+           "no outside market data is used. Points marked “to be verified” must be checked "
+           "before this report is relied on.")
+
+
+def _ai_note(doc):
+    _para(doc, AI_NOTE, size=9, italic=True)
+
+
+def _ai_section(doc, model: dict, key: str, title: str, numbering, sub: str):
+    """A Part B section (services/real_estate_ai.py); left out when it was not written."""
+    text = str((model.get("re_ai") or {}).get(key) or "").strip()
+    if not text:
+        return
+    wb._heading(doc, title, numbering, sub=sub)
+    _ai_note(doc)
+    wb._render_markdownish(doc, text)
+
+
+def _swot_section(doc, model: dict, numbering):
+    swot = (model.get("re_ai") or {}).get("swot") or {}
+    if not all(swot.get(k) for k in ("strengths", "weaknesses", "opportunities", "threats")):
+        return
+    wb._heading(doc, "SWOT Analysis", numbering,
+                sub="Strengths, weaknesses, opportunities and threats")
+    _ai_note(doc)
+    cell = lambda k: "\n".join(f"• {p}" for p in swot[k])
+    _table(doc, ["Strengths", "Weaknesses"], [[cell("strengths"), cell("weaknesses")]],
+           caption="SWOT — Strengths and Weaknesses")
+    _table(doc, ["Opportunities", "Threats"], [[cell("opportunities"), cell("threats")]],
+           caption="SWOT — Opportunities and Threats")
+    _section_note(doc, "swot")
+
+
 def _new_doc(project: dict):
     doc = Document()
     wb._set_base_font(doc)
@@ -1349,6 +1384,12 @@ def _compose_long(model: dict, project: dict, toc=None, skip_toc=False, figures=
                     sub="How the project earns, what it costs and how the money comes back")
         wb._render_markdownish(doc, bm)
 
+    # Part B: market and feasibility, written from the project's own data only
+    _ai_section(doc, model, "market", "Market and Demand", num,
+                "What the project offers, to whom, and what must be checked locally")
+    _ai_section(doc, model, "feasibility", "Feasibility Assessment", num,
+                "Technical, financial, market and legal view, from the project's own data")
+
     # 6-8. Summary, ratios, revenue mix
     _financial_summary(doc, model, num)
     _key_ratios(doc, model, num)
@@ -1362,6 +1403,7 @@ def _compose_long(model: dict, project: dict, toc=None, skip_toc=False, figures=
     _assumptions(doc, model, num)
 
     # 20 conclusion, 21 charts, 22 limitations, 23 references
+    _swot_section(doc, model, num)
     _conclusion(doc, model, project, num)
     _charts(doc, model, project, num)
     _limitations_section(doc, model, num)
