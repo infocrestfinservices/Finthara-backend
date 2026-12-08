@@ -171,7 +171,12 @@ def _generate_chunk(project, agent_context, fields, currency, constraints="") ->
     from config import settings
     raw = invoke_llm(_prompt(project, agent_context, fields, currency, constraints),
                      heavy=settings.CELLFILL_HEAVY)
-    data = _extract_json(raw)
+    return _coerce_values(_extract_json(raw), fields)
+
+
+def _coerce_values(data, fields) -> dict:
+    """Keep only values that fit their cell: a known key, an enum copied from the
+    template's own options, non-empty text for text cells, a number for number cells."""
     types = {k: ftype for (k, _, ftype, _, _, _) in fields}
     opts = {k: o for (k, _, _, _, _, o) in fields}
     out, dropped = {}, []
@@ -344,3 +349,65 @@ def generate_template_inputs(project: dict, purpose_key: str, template_id: str,
     logger.info("AI generated %d/%d input values for %s/%s",
                 len(result), len(fields), purpose_key, template_id)
     return result
+
+
+def _instruction_prompt(project: dict, fields, answers: dict, currency: str,
+                        instructions: str) -> str:
+    lines = []
+    for key, label, ftype, _sample, hint, options in fields:
+        if ftype == "percent":
+            unit = "decimal fraction (0.15 = 15%)"
+        elif ftype == "enum":
+            unit = "one of: " + " | ".join(options)
+        else:
+            unit = ftype
+        cur = answers.get(key, "")
+        lines.append(f'- "{key}" | {label} | unit: {unit} | CURRENT: {cur}')
+    return f"""You are a senior Chartered Accountant editing the INPUT assumptions of a client's existing project financial model (an Excel workbook). The workbook's formulas compute every statement from these inputs; you may only change input values.
+
+CLIENT BUSINESS:
+{_project_summary(project)}
+
+THE CLIENT ASKED FOR THIS CHANGE (in their own words):
+\"\"\"{instructions}\"\"\"
+
+INPUT CELLS WITH THEIR CURRENT VALUES (money in {currency}):
+{chr(10).join(lines)}
+
+Decide which of these input cells must change to carry out the client's request, and to what value.
+Rules:
+- Change ONLY the cells the request is about (and any cell that must move with them to keep the model consistent, e.g. equity + loan = project cost). Every other cell stays exactly as it is — do not list it.
+- Apply the request ONCE to the CURRENT value shown (e.g. "raise the price by 10%" on a current 500 gives 550).
+- Same units as the current values: percentages as decimal fractions, money as plain numbers, enum cells copied verbatim from their options.
+- If part of the request cannot be done by changing input values — new tables, layout, wording, sections, charts — do NOT invent a cell change for it; explain it in "not_applied".
+
+Return ONLY one JSON object:
+{{"changes": {{"Sheet!Cell": <new value>, ...}}, "not_applied": "<short plain-English note of anything that is not an input change, or empty>"}}"""
+
+
+def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: str,
+                                 answers: dict, instructions: str) -> tuple[dict, str]:
+    """The Excel side of a regeneration instruction: ONE call on the cell-fill model that
+    maps the user's words onto the template's input cells.
+
+    Returns ({"Sheet!Cell": new_value} for only the cells that actually change,
+    note about anything that is not an input change). The caller merges the changes
+    over the stored answers, so every other figure stays identical.
+    """
+    instructions = (instructions or "").strip()
+    schema = load_schema(purpose_key, template_id)
+    if not instructions or not schema:
+        return {}, ""
+    from config import settings
+    fields = _fields_for_prompt(schema)
+    currency = project.get("currency") or "INR"
+    raw = invoke_llm(_instruction_prompt(project, fields, answers or {}, currency, instructions),
+                     heavy=settings.CELLFILL_HEAVY)
+    data = _extract_json(raw) or {}
+    changes = _coerce_values(data.get("changes") or {}, fields)
+    # Only real changes: a "change" to the value already there is not one.
+    changes = {k: v for k, v in changes.items() if (answers or {}).get(k) != v}
+    note = str(data.get("not_applied") or "").strip()
+    logger.info("instruction edit: %d input cell(s) changed for %s/%s",
+                len(changes), purpose_key, template_id)
+    return changes, note
