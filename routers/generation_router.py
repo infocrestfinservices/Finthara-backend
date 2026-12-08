@@ -81,6 +81,15 @@ class GenerateRequest(BaseModel):
     # "just let me see the numbers" run should do. Default True because that is the
     # everyday case; pass excel_only=false when the Word/PDF report is actually wanted.
     excel_only: bool = True
+    # Which deliverables a REGENERATION should change: any of "excel", "word". The user
+    # picks them, and only the AI each one needs is called:
+    #   excel -> the instruction is turned into input-cell changes (one cell-fill call);
+    #            the written report keeps its text.
+    #   word  -> the narrative is rewritten with the instruction (the heavy call);
+    #            the input cells are not touched by the instruction.
+    # None = the old behaviour, decided by excel_only (kept for older clients and for a
+    # project's first generation, which always builds everything as before).
+    targets: list[str] | None = None
 
 
 # Reserved key used to remember the chosen template inside the persisted answers.
@@ -89,6 +98,19 @@ _TEMPLATE_KEY = "_template_id"
 _FILLED_TEMPLATE_KEY = "_filled_template_id"
 # The user's free-text requirements for the report.
 _INSTRUCTIONS_KEY = "_user_instructions"
+# The instruction text last turned into Excel input changes. An instruction such as "raise
+# the price by 10%" must change the cells ONCE: the box comes back pre-filled on the next
+# regeneration, and re-applying it would compound the change every run.
+_EXCEL_APPLIED_KEY = "_excel_instructions_applied"
+# The template input cells the AI has already been asked to fill: {"template", "cells"}.
+_ASKED_CELLS_KEY = "_cells_asked"
+
+# Model keys recomputed from the workbook on every run. A regeneration that does not
+# rewrite the Word report keeps every OTHER key of the previous model (the narrative,
+# references, market research ...) so the written report is not wiped.
+_NUMERIC_MODEL_KEYS = ("kpis", "consistency_checks", "financial_summary", "market_segments",
+                       "statement_tables", "key_assumptions", "real_estate")
+_TARGETS = ("excel", "word")
 
 
 def _slug(text: str) -> str:
@@ -548,7 +570,7 @@ _AGENT_CACHE_FINANCE_KEY = "_agent_context_finance"
 
 
 def _build_agent_context(project: Project, purpose_key: str, answers: dict,
-                         refresh: bool = False) -> str:
+                         refresh: bool = False, on_call=None) -> str:
     """Reuse the existing agents to produce supporting analysis, now purpose-aware.
 
     The three agents are independent, so we run them concurrently (each call is
@@ -608,6 +630,8 @@ def _build_agent_context(project: Project, purpose_key: str, answers: dict,
             business_name=name, industry=industry, country=country, description=desc),
     }
 
+    if on_call:     # audit: these three agents are real AI calls (not the cache)
+        on_call("Market research + Feasibility + SWOT agents (cheap model)")
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {title: pool.submit(_safe, title, fn) for title, fn in tasks.items()}
         # Preserve a stable order in the combined context.
@@ -1006,6 +1030,153 @@ def _load_model(project: Project) -> dict:
         raise HTTPException(status_code=409, detail="Stored financial model is corrupted. Re-generate the report.")
 
 
+# ── Report versions ─────────────────────────────────────────────────────────────────────
+# Every generation run leaves a ReportVersion row: the snapshot its Excel and Word files are
+# built from, plus what the run did. An older version's files are rebuilt from that snapshot
+# with no AI call, so v1 stays downloadable after v2 is built.
+
+def _project_columns(project: Project) -> dict:
+    return {c.name: getattr(project, c.name) for c in Project.__table__.columns}
+
+
+def _current_state(db: Session, project: Project) -> dict | None:
+    rep = project.report
+    if not rep or not rep.financial_model:
+        return None
+    q = (db.query(QuestionnaireAnswer.collected_data)
+           .filter(QuestionnaireAnswer.project_id == project.id).first())
+    return {
+        "answers": q[0] if q else None,
+        "financial_model": rep.financial_model,
+        "report_content": rep.report_content,
+        "financial_format": rep.financial_format,
+        "project_fields": json.dumps(_project_columns(project), default=str),
+    }
+
+
+def _latest_version(db: Session, project_id: int):
+    from models.report_version_model import ReportVersion
+    return (db.query(ReportVersion).filter(ReportVersion.project_id == project_id)
+              .order_by(ReportVersion.version_no.desc()).first())
+
+
+def _record_version(db: Session, project: Project, targets: str, instructions: str | None,
+                    audit: dict | None, user_id: int | None):
+    """Keep the report as it stands now as the next version number."""
+    from models.report_version_model import ReportVersion
+    st = _current_state(db, project)
+    if st is None:
+        raise RuntimeError("This project has no report to keep as a version.")
+    last = _latest_version(db, project.id)
+    v = ReportVersion(project_id=project.id, version_no=(last.version_no + 1) if last else 1,
+                      created_by=user_id, targets=targets, instructions=instructions,
+                      audit=json.dumps(audit, default=str) if audit is not None else None, **st)
+    db.add(v)
+    db.commit()
+    return v
+
+
+def _ensure_current_version(db: Session, project: Project) -> int | None:
+    """Before a regeneration rebuilds the report, make sure the report as it is NOW is kept.
+
+    - A report generated before versions existed has none: it becomes version 1.
+    - The latest version can lag the live data a little — the Word download writes the
+      sections it fills in back into the model, the Excel download its SWOT cells, and the
+      branding lives in the same answers blob. Those touch-ups are part of the SAME version
+      (no AI-written report came out of them), so its snapshot is refreshed in place rather
+      than counted as a new version.
+    Returns the version number the regeneration is based on."""
+    st = _current_state(db, project)
+    if st is None:
+        return None
+    last = _latest_version(db, project.id)
+    if last is None:
+        return _record_version(db, project, targets="original", instructions=None,
+                               audit={"notes": ["The report as it was before versions were "
+                                                "kept."], "ai_calls": []},
+                               user_id=None).version_no
+    if any(getattr(last, k) != v for k, v in st.items()):
+        for k, v in st.items():
+            setattr(last, k, v)
+        db.commit()
+    return last.version_no
+
+
+def _version_or_404(db: Session, project: Project, version_no: int):
+    from models.report_version_model import ReportVersion
+    v = (db.query(ReportVersion).filter(ReportVersion.project_id == project.id,
+                                        ReportVersion.version_no == version_no).first())
+    if not v:
+        raise HTTPException(status_code=404, detail="That version of the report does not exist.")
+    return v
+
+
+def _snapshot_view(project: Project, v) -> tuple:
+    """(project-like object, answers, model) for building a version's files.
+
+    The project object is a TRANSIENT copy carrying the project's fields as they were when
+    the version was made (never added to the session, so nothing is written back)."""
+    from datetime import datetime as _dt
+    fields = {}
+    try:
+        fields = json.loads(v.project_fields or "{}")
+    except (ValueError, TypeError):
+        fields = {}
+    cols = {c.name: c for c in Project.__table__.columns}
+    copy = Project()
+    for name in cols:
+        val = fields.get(name, getattr(project, name))
+        if name == "created_at" and isinstance(val, str):
+            try:
+                val = _dt.fromisoformat(val)
+            except ValueError:
+                val = project.created_at
+        setattr(copy, name, val)
+    copy.id = project.id
+    try:
+        answers = json.loads(v.answers or "{}")
+    except (ValueError, TypeError):
+        answers = {}
+    for k in _STALE_WC_SEED_KEYS:
+        answers.pop(k, None)
+    try:
+        model = json.loads(v.financial_model or "{}")
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=409, detail="This version's stored model is corrupted.")
+    return copy, answers, model
+
+
+@router.get("/{project_id}/versions")
+def list_versions(project: Project = Depends(get_owned_project), db: Session = Depends(get_db)):
+    """Every version of this report, newest first, with what each regeneration changed."""
+    from models.report_version_model import ReportVersion
+    rows = (db.query(ReportVersion).filter(ReportVersion.project_id == project.id)
+              .order_by(ReportVersion.version_no.desc()).all())
+    out = []
+    for i, v in enumerate(rows):
+        try:
+            audit = json.loads(v.audit or "{}")
+        except (ValueError, TypeError):
+            audit = {}
+        try:
+            word = Report(financial_model=v.financial_model).word_report
+        except Exception:
+            word = False
+        out.append({
+            "version": v.version_no,
+            "created_at": v.created_at.isoformat() if v.created_at else None,
+            "targets": v.targets,
+            "instructions": v.instructions,
+            "is_current": i == 0,
+            "has_word_report": word,
+            "ai_calls": audit.get("ai_calls") or [],
+            "changed_cells": audit.get("changed_cells") or {},
+            "notes": audit.get("notes") or [],
+            "based_on": audit.get("based_on"),
+        })
+    return {"versions": out}
+
+
 # 402 Payment Required, not 403: the caller is who they say they are and owns the project —
 # what is missing is a plan that covers this. The frontend keys the upgrade prompt off it,
 # so it must not be conflated with an auth failure.
@@ -1043,6 +1214,13 @@ def generate(req: GenerateRequest, project: Project = Depends(require_project_ed
     # A project that already has a report is a REGENERATION: the plan includes a few per
     # report, then each costs a bought credit. Counted only when the run succeeds.
     is_regeneration = project.report is not None
+    if req.targets is not None:
+        picked = [t for t in dict.fromkeys(str(t).strip().lower() for t in req.targets)]
+        if not picked or any(t not in _TARGETS for t in picked):
+            raise HTTPException(status_code=422,
+                                detail="Pick what to regenerate: the Excel workbook, the Word "
+                                       "report, or both.")
+        req.targets = picked
     if is_regeneration:
         _require(may_regenerate(holder, project))
     _require(claim_generation(db, holder, project))
@@ -1055,6 +1233,7 @@ def generate(req: GenerateRequest, project: Project = Depends(require_project_ed
 
     job = generation_jobs.create(db, project_id=project.id, user_id=current_user.id)
     pid = project.id
+    uid = current_user.id
     req_data = req.model_dump()
 
     def _work(jdb, jjob):
@@ -1063,11 +1242,27 @@ def generate(req: GenerateRequest, project: Project = Depends(require_project_ed
         proj = jdb.query(Project).filter(Project.id == pid).first()
         if not proj:
             raise RuntimeError("The project was deleted before its report could be built.")
-        result = _run_generation(jdb, proj, GenerateRequest(**req_data),
-                                 prog=lambda p, s: generation_jobs.progress(jdb, jjob, p, s))
+        # The file comes first: before anything is rebuilt, the report as it stands now is
+        # kept as a version, so the run below never overwrites the only copy of it.
+        based_on = _ensure_current_version(jdb, proj) if is_regeneration else None
+        audit = {"based_on": based_on, "ai_calls": [], "changed_cells": {}, "notes": []}
+        r = GenerateRequest(**req_data)
+        result = _run_generation(jdb, proj, r,
+                                 prog=lambda p, s: generation_jobs.progress(jdb, jjob, p, s),
+                                 audit=audit)
         if is_regeneration:
             payer = jdb.query(User).filter(User.id == holder_id).first()
             record_regeneration(jdb, payer, proj)
+        try:
+            jdb.refresh(proj)
+            v = _record_version(jdb, proj, targets=result.get("targets") or "excel,word",
+                                instructions=(r.instructions or "").strip() or None,
+                                audit=audit, user_id=uid)
+            result["version"] = v.version_no
+        except Exception:
+            # The report itself is built and saved; a failed history row must not fail it.
+            logger.exception("generate: could not record the version for project %s", pid)
+        result["audit"] = audit
         return result
 
     generation_jobs.submit(job.id, _work)
@@ -1111,16 +1306,88 @@ def generation_job_status(job_id: str, db: Session = Depends(get_db),
     return out
 
 
-def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=None) -> dict:
+def _apply_excel_instruction(project: Project, answers: dict, req: GenerateRequest,
+                             tpurpose: str, template: dict, audit: dict, _ai, _p) -> dict:
+    """Carry the user's instruction into the WORKBOOK: one cell-fill-model call turns it
+    into new values for the input cells it is about; every other cell keeps its stored
+    value, and the template's formulas then move every statement that depends on them.
+
+    Runs only on a regeneration that targets the Excel. Skipped (no call) when there is no
+    instruction, or when this exact text was already applied — re-applying "raise the price
+    by 10%" would raise it again on every run."""
+    text = (req.instructions or "").strip()
+    if not text:
+        return answers
+    if answers.get(_EXCEL_APPLIED_KEY) == text:
+        audit["notes"].append(
+            "Excel: this instruction was already applied to the workbook in an earlier "
+            "version, so it was not applied again (that would repeat the change).")
+        return answers
+    _p(50, "Applying your changes to the workbook")
+    _ai("Excel: instruction -> input cells (cell-fill model)")
+    try:
+        from services.template_model_service import apply_instructions_to_inputs
+        changes, note = apply_instructions_to_inputs(
+            _project_dict(project, answers), tpurpose, template["id"], answers, text)
+    except Exception:
+        logger.exception("generate: project=%s instruction -> input cells failed", project.id)
+        audit["notes"].append("Excel: the instruction could not be applied to the workbook "
+                              "this time, so its figures are unchanged. Please try again.")
+        return answers
+    typed = set((req.purpose_answers or {}).keys())
+    for k, v in changes.items():
+        if k in typed:          # a figure the user typed on the review screen wins
+            continue
+        audit["changed_cells"][k] = {"from": answers.get(k), "to": v, "by": "instruction"}
+        answers[k] = v
+    answers[_EXCEL_APPLIED_KEY] = text
+    if not any(c.get("by") == "instruction" for c in audit["changed_cells"].values()):
+        audit["notes"].append("Excel: the instruction did not need any input figure to change.")
+    if note:
+        audit["notes"].append("Excel: " + note)
+    return answers
+
+
+def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=None,
+                    audit: dict | None = None) -> dict:
     """The generation pipeline itself. Runs on a worker thread (see services/generation_jobs.py)
     with its own db session; `prog(pct, stage)` reports progress to the job row, or is a
-    no-op when called directly."""
+    no-op when called directly.
+
+    `audit`, when given, is filled with what the run did: the AI calls it made, the input
+    cells an instruction changed, and notes for the user (stored on the report version)."""
     def _p(pct, stage):
         if prog:
             try:
                 prog(pct, stage)
             except Exception:
                 logger.debug("progress callback failed", exc_info=True)
+
+    if audit is None:
+        audit = {"ai_calls": [], "changed_cells": {}, "notes": []}
+    audit.setdefault("ai_calls", [])
+    audit.setdefault("changed_cells", {})
+    audit.setdefault("notes", [])
+
+    def _ai(name):
+        audit["ai_calls"].append(name)
+
+    # A TARGETED regeneration: the project already has a report and the caller said which
+    # deliverables to change. Only then does the run differ from the classic pipeline —
+    # a first generation, or a caller that sends no targets, runs exactly as before.
+    old_model = None
+    if req.targets is not None and project.report is not None and project.report.financial_model:
+        try:
+            old_model = json.loads(project.report.financial_model)
+        except (ValueError, TypeError):
+            old_model = None
+    targeted = old_model is not None
+    if targeted:
+        want_excel = "excel" in req.targets
+        want_word = "word" in req.targets
+    else:
+        want_excel, want_word = True, not req.excel_only
+    skip_narrative = (not want_word) if targeted else req.excel_only
 
     _p(3, "Reading your inputs")
     purpose_key = resolve_purpose(project.purpose, project.financial_format)
@@ -1131,6 +1398,9 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
     # away every previously computed input cell — the AI then refilled them from
     # scratch and the whole model (names, currency, every number) came back different.
     answers = dict(_stored_answers(db, project))
+    for k, v in (req.purpose_answers or {}).items():
+        if "!" in str(k) and answers.get(k) != v:
+            audit["changed_cells"][k] = {"from": answers.get(k), "to": v, "by": "you"}
     answers.update(req.purpose_answers or {})
     if req.template_id:
         answers[_TEMPLATE_KEY] = req.template_id
@@ -1154,8 +1424,16 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
     _p(12, "Researching your market and industry")
     # Real Estate (switch ON + card only): the three agents' text is not used by its Word
     # report (services/real_estate_word.py), so they are not called at all (27 Nov 2026).
-    agent_context = "" if _rebl.is_real_estate(_re_check) else _build_agent_context(
-        project, purpose_key, answers, refresh=req.refresh_inputs)
+    if _rebl.is_real_estate(_re_check):
+        agent_context = ""
+    elif targeted and not want_word:
+        # Excel only: these three agents write the market / feasibility / SWOT text of the
+        # WORD report, which this run is not changing — so they are not called. Built later
+        # only if the workbook needs a fresh AI fill (see below), which uses them as context.
+        agent_context = ""
+    else:
+        agent_context = _build_agent_context(project, purpose_key, answers,
+                                             refresh=req.refresh_inputs, on_call=_ai)
     _p(45, "Building the financial model")
 
     # What the user asked for in their own words. Deliberately NOT merged into
@@ -1227,6 +1505,15 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         _schema_cells = {f"{g['sheet']}!{f['cell']}"
                          for g in _sch.get("groups", []) for f in g.get("fields", [])}
         missing_cells = [c for c in _schema_cells if c not in answers]
+        if targeted:
+            # A cell the AI was already asked for and left blank (e.g. the unused rows of
+            # the five target-market segments — the prompt tells it to leave them blank) is
+            # not NEW: re-asking would spend a cell-fill call on every regeneration for
+            # nothing. Only cells never asked for still count as missing.
+            asked = answers.get(_ASKED_CELLS_KEY) or {}
+            if asked.get("template") == template["id"]:
+                done = set(asked.get("cells") or [])
+                missing_cells = [c for c in missing_cells if c not in done]
         # The AI only invents the input cells ONCE. Re-asking it on every regeneration is
         # what made a re-run produce a different business. With inputs already on file the
         # model is rebuilt from those exact figures, so ten regenerations give ten
@@ -1241,11 +1528,21 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
                 logger.info("generate: project=%s filling %d NEW schema cells (e.g. revenue "
                             "streams); the %d stored cells are kept unchanged",
                             project.id, len(missing_cells), len(existing_cells))
+            if targeted and not agent_context:
+                # Excel-only run that still needs a fresh fill: give the fill the same
+                # business context a full run would (the cached copy when there is one).
+                agent_context = _build_agent_context(project, purpose_key, answers,
+                                                     refresh=req.refresh_inputs, on_call=_ai)
+            _ai("Excel: fill input cells (cell-fill model)")
             try:
                 ai_inputs = generate_template_inputs(
                     _project_dict(project, answers), tpurpose, template["id"], agent_context)
             except Exception as e:
                 logger.exception("generate: AI template-input generation errored")
+            if ai_inputs:
+                # Remember which cells the AI has been asked for (see `targeted` above).
+                answers[_ASKED_CELLS_KEY] = {"template": template["id"],
+                                             "cells": sorted(_schema_cells)}
         user_cells = existing_cells
         # Never ship the untouched sample: if the AI produced no values (and the
         # user supplied none), fail loudly instead of returning the sample as-is.
@@ -1258,6 +1555,9 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
             )
         answers = {**ai_inputs, **answers}  # user-provided "Sheet!Cell" values win
         answers[_FILLED_TEMPLATE_KEY] = template["id"]
+        if targeted and want_excel:
+            answers = _apply_excel_instruction(project, answers, req, tpurpose, template,
+                                               audit, _ai, _p)
         # Make the money tie to what the client actually said: the AI filled the
         # financing from their figures but costed the assets independently, so a ₹3cr
         # project financed by a ₹2.1cr loan showed only ₹40 lakh of assets — sources
@@ -1357,6 +1657,11 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
                                exc_info=True)
     if _re_hidden_template is not None:     # Real Estate: put its template back
         template = _re_hidden_template
+    _ask = (req.instructions or "").strip()
+    if (targeted and want_excel and _ask and answers.get(_EXCEL_APPLIED_KEY) != _ask
+            and "Excel: instruction -> input cells (cell-fill model)" not in audit["ai_calls"]):
+        audit["notes"].append("Excel: this report's workbook is not built from editable input "
+                              "cells, so the instruction could not be applied to it.")
 
     _persist_answers(db, project, answers)
 
@@ -1400,7 +1705,7 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
     # Real Estate (Bank Loan -> Real Estate card, switch ON only): its Word report is built
     # from the workbook by services/real_estate_word.py, so the CMA narrative call is
     # skipped for it exactly as on a workbook-only run (agreed 27 Nov 2026).
-    if req.excel_only or _re_track is not None:
+    if skip_narrative or _re_track is not None:
         # The written report is the ONE expensive call in this pipeline — minutes of
         # reasoning on the heavy model — and the Excel workbook does not use a word of it:
         # every figure there comes from the input cells and the sheet's own formulas. So
@@ -1410,12 +1715,21 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         # Nothing is lost permanently. The input cells are stored, and a later run with
         # excel_only=False reuses them, so the numbers come back IDENTICAL and only the
         # prose is added.
-        model = {"narrative": {}, "kpis": [], "sheets": []}
+        if targeted and not want_word:
+            # The Word report is not being changed: keep everything the previous version's
+            # written report had (narrative, references, market research ...). Only the
+            # figures read from the workbook are recomputed below.
+            model = {k: v for k, v in old_model.items() if k not in _NUMERIC_MODEL_KEYS}
+            model.setdefault("narrative", {})
+            model.setdefault("kpis", [])
+        else:
+            model = {"narrative": {}, "kpis": [], "sheets": []}
         logger.info("generate: project=%s excel_only — narrative skipped, no heavy call",
                     project.id)
-        if _re_track is not None and not req.excel_only:
+        if _re_track is not None and not skip_narrative:
             model["word_report"] = True     # the Real Estate report needs no narrative call
     else:
+        _ai("Word: written report narrative (heavy model)")
         try:
             model = generate_financial_model(_project_dict(project, answers), purpose_key,
                                              agent_context, sample_blueprint=sample_blueprint,
@@ -1438,6 +1752,10 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         swot_md = agent_context.split("SWOT:", 1)[1] if "SWOT:" in agent_context else None
         if _rebl.is_real_estate(_re_check):
             swot_md = ""        # Real Estate: no SWOT, and never a SWOT call from the annex
+        elif swot_md is None and targeted and not want_word:
+            swot_md = ""        # Excel only: keep the stored SWOT cells, no SWOT agent call
+        if swot_md is None:
+            _ai("SWOT agent for the workbook annex (cheap model)")
         if swot_md and "\n\nVERIFIED" in swot_md:
             swot_md = swot_md.split("\n\nVERIFIED", 1)[0]
         # The market-research and feasibility agents already run for every report, but
@@ -1490,18 +1808,30 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
     # Where the market and industry content came from. Skipped for excel_only, which asks
     # for the workbook alone and pays for no prose. Never fatal — a report without a
     # reference list is still a report.
-    if not req.excel_only:
+    if not skip_narrative:
         try:
             _p(85, "Compiling sources and references")
-            from agents.references_agent import references_agent
-            refs = references_agent(_project_dict(project, answers))
-            if refs:
-                model["references"] = refs
+            if targeted and old_model.get("references"):
+                # The sources describe the industry, not this run's wording: reuse them.
+                model["references"] = old_model["references"]
+            else:
+                _ai("Word: references (cheap model)")
+                from agents.references_agent import references_agent
+                refs = references_agent(_project_dict(project, answers))
+                if refs:
+                    model["references"] = refs
         except Exception:
             logger.warning("generate: references unavailable", exc_info=True)
 
     _p(93, "Writing up the report")
-    preview = _preview_markdown(model, purpose_key, project, excel_only=req.excel_only)
+    no_word = (not want_word and not model.get("word_report")) if targeted else req.excel_only
+    if (targeted and want_excel and not want_word and model.get("word_report")
+            and audit["changed_cells"]):
+        audit["notes"].append(
+            "Word: the written commentary was kept as it was. Its tables read the new figures, "
+            "but the text may still describe the old ones — regenerate with Word ticked to "
+            "rewrite it.")
+    preview = _preview_markdown(model, purpose_key, project, excel_only=no_word)
 
     # Persist on the project's report row.
     report = project.report
@@ -1524,7 +1854,10 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         "sheet_names": [s.get("name") for s in model.get("sheets", [])],
         # So the UI can tell the user why there is no written report, and offer the
         # "generate the report too" action instead of looking broken.
-        "excel_only": req.excel_only,
+        "excel_only": no_word,
+        # What this run changed: "excel", "word" or both (stored on the report version).
+        "targets": ",".join(req.targets) if targeted else
+                   ("excel" if req.excel_only else "excel,word"),
     }
 
 
@@ -1552,9 +1885,32 @@ def _excel_fingerprint(db: Session, project: Project) -> str:
     ])
 
 
+def _version_kind(version_no: int) -> str:
+    return f"v{int(version_no)}_excel"
+
+
+def _version_fingerprint(v) -> str:
+    return excel_cache.fingerprint(["version", v.id, v.answers, v.financial_model,
+                                    v.project_fields])
+
+
+def _build_version_excel(db: Session, project: Project, version_no: int) -> tuple:
+    """An older version's workbook, rebuilt from its snapshot — no AI call."""
+    v = _version_or_404(db, project, version_no)
+    proj, answers, model = _snapshot_view(project, v)
+    data, fname, media = _build_excel_file(db, proj, answers=answers, model=model,
+                                           allow_ai=False)
+    base, dot, ext = fname.rpartition(".")
+    return data, (f"{base}_v{version_no}.{ext}" if dot else f"{fname}_v{version_no}"), media
+
+
 def _build_job(project_id: int, fp: str, kind: str = "excel") -> None:
     """Worker-thread body: build the file on its own db session and cache it."""
-    builder = _build_pdf_file if kind == "pdf" else _build_excel_file
+    m = re.fullmatch(r"v(\d+)_excel", kind)
+    if m:
+        builder = lambda d, p: _build_version_excel(d, p, int(m.group(1)))  # noqa: E731
+    else:
+        builder = _build_pdf_file if kind == "pdf" else _build_excel_file
     db = SessionLocal()
     try:
         project = db.query(Project).filter(Project.id == project_id).first()
@@ -1615,11 +1971,17 @@ def download_excel(project: Project = Depends(get_owned_project), db: Session = 
                              headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
-def _build_excel_file(db: Session, project: Project) -> tuple:
+def _build_excel_file(db: Session, project: Project, answers: dict | None = None,
+                      model: dict | None = None, allow_ai: bool = True) -> tuple:
     """The workbook bytes, its filename and media type — the one builder behind both the
-    direct download and the background build, so both produce the same file."""
+    direct download and the background build, so both produce the same file.
+
+    answers/model/allow_ai=False build an OLDER VERSION from its snapshot: nothing is read
+    from or written to the live report, and no AI back-fill runs."""
     purpose_key = resolve_purpose(project.purpose, project.financial_format)
-    answers = _stored_answers(db, project)
+    snapshot = answers is not None
+    if answers is None:
+        answers = _stored_answers(db, project)
 
     # Real Estate (switch ON + Real Estate card only): always its own 60-month workbook,
     # filled from real_estate_reconcile -- never the CMA or short workbook.
@@ -1634,7 +1996,8 @@ def _build_excel_file(db: Session, project: Project) -> tuple:
     if _is_short(project):
         from services.short_report import build_short_excel
         try:
-            data = build_short_excel(_load_model(project), _project_dict(project, answers))
+            data = build_short_excel(model if model is not None else _load_model(project),
+                                     _project_dict(project, answers))
         except HTTPException:
             raise
         except Exception as e:
@@ -1645,7 +2008,7 @@ def _build_excel_file(db: Session, project: Project) -> tuple:
     # Ensure the workbook annex (SWOT + Conclusion) is populated even for projects
     # generated before the annex existed: if the stored answers carry no SWOT cells,
     # build them now from the stored model and the SWOT agent. Non-fatal.
-    if not any(k.startswith("SWOT!") for k in answers):
+    if allow_ai and not snapshot and not any(k.startswith("SWOT!") for k in answers):
         try:
             from services.report_annex_service import build_annex_cell_answers
             model = None
@@ -1707,7 +2070,8 @@ def _build_excel_file(db: Session, project: Project) -> tuple:
     if has_sample(purpose_key):
         # Sample-driven purpose (no template-fill template): mirror the sample's
         # structure using the LLM-built model.
-        model = _load_model(project)
+        if model is None:
+            model = _load_model(project)
         data = build_excel(model, purpose_key, _project_dict(project, {}))
     else:
         # Deterministic, fully formula-driven model. Assumptions are derived from
@@ -1717,13 +2081,21 @@ def _build_excel_file(db: Session, project: Project) -> tuple:
     return data, f"{_slug(project.title)}_financial_model.xlsx", XLSX_MIME
 
 
-def _build_word_report(project: Project, db: Session, cover_art: bool = True):
+def _build_word_report(project: Project, db: Session, cover_art: bool = True,
+                       answers: dict | None = None, model: dict | None = None,
+                       allow_ai: bool = True):
     """The Word report bytes + base filename. For an uploaded Word (.docx) template
     this fills its {{placeholders}}; otherwise it builds the narrative report from the
     stored model (whose KPIs are the server-recalculated, consistent values).
-    cover_art=False leaves out the cover photo (the PDF has none)."""
+    cover_art=False leaves out the cover photo (the PDF has none).
+
+    answers/model/allow_ai=False build an OLDER VERSION from its snapshot: the sections
+    the download normally fills in with AI are left as the version had them, and nothing
+    is saved back."""
     purpose_key = resolve_purpose(project.purpose, project.financial_format)
-    answers = _stored_answers(db, project)
+    snapshot = model is not None
+    if answers is None:
+        answers = _stored_answers(db, project)
     tpurpose, template = _resolve_template(purpose_key, answers, project.industry, project.purpose,
                                            project.currency)
     if template and template.get("engine") == "docx_fill" and template_path(tpurpose, template["id"]):
@@ -1734,7 +2106,7 @@ def _build_word_report(project: Project, db: Session, cover_art: bool = True):
             ctx[k.split("!", 1)[1] if "!" in k else k] = v
         data = fill_docx(template_path(tpurpose, template["id"]), ctx)
         return data, f"{_slug(project.title)}_{template['id']}"
-    model = _load_model(project)
+    model = dict(model) if snapshot else _load_model(project)
     from services import real_estate_bank_loan as _rebl
     if _rebl.is_real_estate(template) and _is_short(project):
         # Real Estate: its own overview, from the workbook (services/real_estate_word.py).
@@ -1785,12 +2157,13 @@ def _build_word_report(project: Project, db: Session, cover_art: bool = True):
     # Real Estate writes its own sections from the project's data only, once, and saves
     # them (services/real_estate_ai.py); the CMA writers below never run for it.
     _re_word = _rebl.is_real_estate(template)
-    if _re_word and _rebl.fill_ai_sections(model, _project_dict(project, answers)) \
+    if _re_word and allow_ai and not snapshot \
+            and _rebl.fill_ai_sections(model, _project_dict(project, answers)) \
             and project.report:
         project.report.financial_model = json.dumps(model)
         db.commit()
-    if not _re_word and (not model.get("references") or not narrative.get("Business Model")
-                         or exec_needed):
+    if allow_ai and not snapshot and not _re_word and (
+            not model.get("references") or not narrative.get("Business Model") or exec_needed):
         pd = _project_dict(project, answers)
         try:
             if not narrative.get("Business Model"):
@@ -1843,6 +2216,68 @@ def download_word(project: Project = Depends(get_owned_project), db: Session = D
         raise HTTPException(status_code=409, detail=f"Word report failed: {e}")
     return StreamingResponse(BytesIO(data), media_type=DOCX_MIME,
                              headers={"Content-Disposition": f'attachment; filename="{base}.docx"'})
+
+
+@router.post("/{project_id}/versions/{version_no}/excel/prepare")
+def prepare_version_excel(version_no: int, project: Project = Depends(get_owned_project),
+                          db: Session = Depends(get_db),
+                          current_user: User = Depends(get_current_user)):
+    """Build an older version's workbook in the background (same flow as /excel/prepare)."""
+    _require(may_export(_plan_holder(db, project, current_user), "excel"))
+    v = _version_or_404(db, project, version_no)
+    fp, kind = _version_fingerprint(v), _version_kind(version_no)
+    st = excel_cache.status(project.id, fp, kind)
+    if st["status"] in ("ready", "running"):
+        return st
+    if excel_cache.begin(project.id, kind):
+        generation_jobs.submit_task(_build_job, project.id, fp, kind)
+    return {"status": "running"}
+
+
+@router.get("/{project_id}/versions/{version_no}/excel/status")
+def version_excel_status(version_no: int, project: Project = Depends(get_owned_project),
+                         db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    _require(may_export(_plan_holder(db, project, current_user), "excel"))
+    v = _version_or_404(db, project, version_no)
+    return excel_cache.status(project.id, _version_fingerprint(v), _version_kind(version_no))
+
+
+@router.get("/{project_id}/versions/{version_no}/excel")
+def download_version_excel(version_no: int, project: Project = Depends(get_owned_project),
+                           db: Session = Depends(get_db),
+                           current_user: User = Depends(get_current_user)):
+    _require(may_export(_plan_holder(db, project, current_user), "excel"))
+    v = _version_or_404(db, project, version_no)
+    fp, kind = _version_fingerprint(v), _version_kind(version_no)
+    cached = excel_cache.get(project.id, fp, kind)
+    if cached:
+        data, fname, media = cached
+    else:
+        data, fname, media = _build_version_excel(db, project, version_no)
+        excel_cache.put(project.id, fp, data, fname, media, kind)
+    return StreamingResponse(BytesIO(data), media_type=media,
+                             headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@router.get("/{project_id}/versions/{version_no}/word")
+def download_version_word(version_no: int, project: Project = Depends(get_owned_project),
+                          db: Session = Depends(get_db),
+                          current_user: User = Depends(get_current_user)):
+    """An older version's Word report, rebuilt from its snapshot — no AI call."""
+    _require(may_export(_plan_holder(db, project, current_user), "word"))
+    v = _version_or_404(db, project, version_no)
+    proj, answers, model = _snapshot_view(project, v)
+    try:
+        data, base = _build_word_report(proj, db, answers=answers, model=model, allow_ai=False)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("word: version %s build failed for project %s", version_no, project.id)
+        raise HTTPException(status_code=409, detail=f"Word report failed: {e}")
+    return StreamingResponse(BytesIO(data), media_type=DOCX_MIME,
+                             headers={"Content-Disposition":
+                                      f'attachment; filename="{base}_v{version_no}.docx"'})
 
 
 def _build_pdf_file(db: Session, project: Project) -> tuple:

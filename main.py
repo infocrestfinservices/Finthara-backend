@@ -52,6 +52,8 @@ from models.audit_log_model import AuditLog  # noqa: F401
 from models.extra_seat_model import ExtraSeat  # noqa: F401  (paid team seats)
 # Background report-generation jobs — same reason (only referenced inside function bodies).
 from models.generation_job_model import GenerationJob  # noqa: F401
+# Every version of a report (v1, v2 ...) kept for download and audit after a regeneration.
+from models.report_version_model import ReportVersion  # noqa: F401
 
 # Blog posts and images (blog_router imports these too; listed here for the same reason).
 from models.blog_model import BlogPost, BlogImage  # noqa: F401
