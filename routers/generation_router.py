@@ -104,6 +104,14 @@ _INSTRUCTIONS_KEY = "_user_instructions"
 _EXCEL_APPLIED_KEY = "_excel_instructions_applied"
 # The template input cells the AI has already been asked to fill: {"template", "cells"}.
 _ASKED_CELLS_KEY = "_cells_asked"
+# Input cells a regeneration INSTRUCTION set: {"Sheet!Cell": value}. The client asked for
+# these figures in their own words, so the deterministic guard chain must not move them
+# back. It used to: the instruction set the unit name, zeroed the by-product rows, and the
+# guards then rewrote the name from the project title and re-seeded the streams, so the
+# version reported the change while the workbook did not carry it.
+_PINNED_KEY = "_instruction_cells"
+# Year 1..5 capacity utilisation.
+_UTILISATION_CELLS = tuple(f"Assumptions!{c}18" for c in "CDEFG")
 
 # Model keys recomputed from the workbook on every run. A regeneration that does not
 # rewrite the Word report keeps every OTHER key of the previous model (the narrative,
@@ -485,6 +493,37 @@ def _style_overrides_for(project: Project) -> dict:
     return {}
 
 
+def _pinned_cells(answers) -> dict:
+    """The input cells a regeneration instruction set ({} when none)."""
+    pins = (answers or {}).get(_PINNED_KEY) if isinstance(answers, dict) else None
+    if not isinstance(pins, dict):
+        return {}
+    return {k: v for k, v in pins.items() if "!" in str(k)}
+
+
+def _restore_pins(answers, pins: dict, step: str = ""):
+    """Put the instruction's cells back after a guard moved them."""
+    if not pins or not isinstance(answers, dict):
+        return answers
+    out = answers
+    for k, v in pins.items():
+        if out.get(k) != v:
+            if out is answers:
+                out = dict(answers)
+            logger.info("pinned: %s kept at %r (the client's instruction); %s wanted %r",
+                        k, v, step or "a guard", out.get(k))
+            out[k] = v
+    return out
+
+
+def _keeping_pins(fn, pins: dict):
+    """`fn` (a guard), followed by putting the instruction's cells back."""
+    def run(answers, *args, **kwargs):
+        return _restore_pins(fn(answers, *args, **kwargs), pins, fn.__name__)
+    run.__name__ = fn.__name__
+    return run
+
+
 def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
     """The deterministic post-AI guard chain, in the one order that is correct.
 
@@ -505,10 +544,12 @@ def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
         # The Real Estate workbook is filled from real_estate_reconcile, not from Sheet!Cell
         # answers; the CMA chain below must never touch it.
         return answers
+    pins = _pinned_cells(answers)
     if str((template or {}).get("id") or "").startswith("feasibility_study_all_industries_"):
         # The Feasibility Study workbook has its own guard; the CMA chain below never sees it.
         from services.feasibility_reconcile import reconcile_feasibility
-        return reconcile_feasibility(answers, project)
+        return _restore_pins(reconcile_feasibility(answers, project), pins,
+                             "reconcile_feasibility")
     if template is not None and not _has_cma_layout(template):
         logger.info("reconcile: template %r is not the CMA layout; guards stood down",
                     (template or {}).get("id"))
@@ -532,6 +573,23 @@ def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
                                                reconcile_gestation, reconcile_covers_drivers,
                                                reconcile_cost_of_project, reconcile_tax,
                                                reconcile_capacity_unit)
+    if pins:
+        # Every guard runs as before, but the cells the client's instruction set are put
+        # back after EACH step, so the next guard works around the client's figures
+        # (e.g. the margin money is sized on the zeroed streams) instead of on the old ones.
+        (reconcile_drivers, reconcile_existing_loan, reconcile_identity, reconcile_industry,
+         reconcile_financing, reconcile_capex, reconcile_working_capital, reconcile_headcount,
+         reconcile_scale, reconcile_streams, reconcile_operating_costs,
+         reconcile_cost_of_project, reconcile_capacity_unit, reconcile_tax,
+         reconcile_covers_drivers, relabel_streams, reconcile_segments, reconcile_phasing,
+         reconcile_gestation) = (
+            _keeping_pins(fn, pins) for fn in (
+                reconcile_drivers, reconcile_existing_loan, reconcile_identity,
+                reconcile_industry, reconcile_financing, reconcile_capex,
+                reconcile_working_capital, reconcile_headcount, reconcile_scale,
+                reconcile_streams, reconcile_operating_costs, reconcile_cost_of_project,
+                reconcile_capacity_unit, reconcile_tax, reconcile_covers_drivers,
+                relabel_streams, reconcile_segments, reconcile_phasing, reconcile_gestation))
     # First: without numeric year/month drivers every projected cell evaluates to
     # #VALUE!, and nothing downstream can be judged.
     answers = reconcile_drivers(answers, project)
@@ -1351,6 +1409,42 @@ def generation_job_status(job_id: str, db: Session = Depends(get_db),
     return out
 
 
+def _no_falling_utilisation(answers: dict, changes: dict, audit: dict) -> dict:
+    """An instruction that caps a later year's utilisation caps the years before it too.
+
+    "Year-5 utilisation must not exceed 90%" came back as Year 5 = 90% with Year 4 left at
+    93.3%, so production (and revenue) fell in the last year. When the instruction moved
+    any utilisation cell, no year may stay above a later one: each is brought down to the
+    lowest later year. Only on that path; a project's own ramp is never touched here."""
+    if not any(c in changes for c in _UTILISATION_CELLS):
+        return changes
+    vals = []
+    for c in _UTILISATION_CELLS:
+        v = changes.get(c, answers.get(c))
+        vals.append(v if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+    out = dict(changes)
+    floor = None
+    moved = []
+    for i in range(len(vals) - 1, -1, -1):
+        v = vals[i]
+        if v is None:
+            continue
+        if floor is not None and v > floor + 1e-9:
+            out[_UTILISATION_CELLS[i]] = floor
+            moved.append(f"Year {i + 1}")
+        else:
+            floor = v
+    if moved:
+        audit["notes"].append(
+            "Excel: utilisation of " + ", ".join(reversed(moved)) + " brought down to the "
+            "later year's level, so production never falls from one year to the next.")
+    return out
+
+
+# The instruction talks about the WRITTEN report (its wording, cover, conclusion).
+_WORD_ASK = re.compile(r"\bword\b|\bnarrative\b|\bdocx?\b|written report|\bpdf\b", re.I)
+
+
 def _apply_excel_instruction(project: Project, answers: dict, req: GenerateRequest,
                              tpurpose: str, template: dict, audit: dict, _ai, _p) -> dict:
     """Carry the user's instruction into the WORKBOOK: one cell-fill-model call turns it
@@ -1380,11 +1474,15 @@ def _apply_excel_instruction(project: Project, answers: dict, req: GenerateReque
                               "this time, so its figures are unchanged. Please try again.")
         return answers
     typed = set((req.purpose_answers or {}).keys())
+    changes = {k: v for k, v in changes.items() if k not in typed}  # the typed figure wins
+    changes = _no_falling_utilisation(answers, changes, audit)
+    pins = dict(_pinned_cells(answers))
     for k, v in changes.items():
-        if k in typed:          # a figure the user typed on the review screen wins
-            continue
         audit["changed_cells"][k] = {"from": answers.get(k), "to": v, "by": "instruction"}
         answers[k] = v
+        pins[k] = v
+    if pins:
+        answers[_PINNED_KEY] = pins
     answers[_EXCEL_APPLIED_KEY] = text
     if not any(c.get("by") == "instruction" for c in audit["changed_cells"].values()):
         audit["notes"].append("Excel: the instruction did not need any input figure to change.")
@@ -1447,6 +1545,12 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         if "!" in str(k) and answers.get(k) != v:
             audit["changed_cells"][k] = {"from": answers.get(k), "to": v, "by": "you"}
     answers.update(req.purpose_answers or {})
+    # A figure typed on the review screen is the client's latest word on that cell: if an
+    # earlier instruction pinned it, the pin now holds the typed value.
+    _pins = _pinned_cells(answers)
+    if _pins and any(k in _pins for k in (req.purpose_answers or {})):
+        answers[_PINNED_KEY] = {k: (req.purpose_answers[k] if k in (req.purpose_answers or {})
+                                    else v) for k, v in _pins.items()}
     if req.template_id:
         answers[_TEMPLATE_KEY] = req.template_id
     if req.instructions is not None:
@@ -1507,6 +1611,7 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
             stale = [k for k in answers if "!" in k]
             for k in stale:
                 answers.pop(k, None)
+            answers.pop(_PINNED_KEY, None)      # those addresses meant another workbook
             logger.info("generate: template changed %s -> %s; dropped %d stale cell answers",
                         previous, template["id"], len(stale))
 
@@ -1603,6 +1708,12 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         if targeted and want_excel:
             answers = _apply_excel_instruction(project, answers, req, tpurpose, template,
                                                audit, _ai, _p)
+            if not want_word and _WORD_ASK.search(req.instructions or ""):
+                audit["notes"].append(
+                    "Word: your instruction also asks for changes to the Word report, but "
+                    "only the Excel workbook was picked, so the Word report was not rebuilt "
+                    "and still has the earlier version's text. Regenerate with the Word "
+                    "report ticked to carry the changes there too.")
         # Make the money tie to what the client actually said: the AI filled the
         # financing from their figures but costed the assets independently, so a ₹3cr
         # project financed by a ₹2.1cr loan showed only ₹40 lakh of assets — sources

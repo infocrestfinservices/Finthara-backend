@@ -404,6 +404,12 @@ Rules:
 - Apply the request ONCE to the CURRENT value shown (e.g. "raise the price by 10%" on a current 500 gives 550).
 - Same units as the current values: percentages as decimal fractions, money as plain numbers, enum cells copied verbatim from their options.
 - If part of the request cannot be done by changing input values — new tables, layout, wording, sections, charts — do NOT invent a cell change for it; explain it in "not_applied".
+- Carry out EVERY point of the request, not only the first few. Go through it point by point: each point ends either in cell changes or in a line of "not_applied".
+- A limit or rule ("must not exceed", "must not fall", "at most", "every year") applies to EVERY cell and year it covers: check all five years, not only the one named.
+- "Zero", "nil", "do not add" or "no" for an income or cost line means ALL of its cells: for a volume x price row, set the volume AND the price to 0.
+- An annual or total amount goes into the cell's own unit: a per-unit cell = amount / that year's volume (capacity x utilisation), a per-month cell = amount / 12.
+- A name, constitution or line of activity the client gives goes into its text cell as written.
+- A target result (total sales, EBITDA, profit) is reached by changing the inputs that produce it — including the lines the client said to remove. If it still cannot be reached, say so in "not_applied".
 
 Return ONLY one valid JSON object, "changes" first:
 {{"changes": {{"Sheet!Cell": <new value>, ...}}, "not_applied": "<short plain-English note of anything that is not an input change, or empty>"}}
