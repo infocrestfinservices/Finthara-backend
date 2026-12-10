@@ -1467,7 +1467,8 @@ def _apply_excel_instruction(project: Project, answers: dict, req: GenerateReque
     try:
         from services.template_model_service import apply_instructions_to_inputs
         changes, note = apply_instructions_to_inputs(
-            _project_dict(project, answers), tpurpose, template["id"], answers, text)
+            _project_dict(project, answers), tpurpose, template["id"], answers, text,
+            keep_unchanged=True)
     except Exception:
         logger.exception("generate: project=%s instruction -> input cells failed", project.id)
         audit["notes"].append("Excel: the instruction could not be applied to the workbook "
@@ -1475,10 +1476,19 @@ def _apply_excel_instruction(project: Project, answers: dict, req: GenerateReque
         return answers
     typed = set((req.purpose_answers or {}).keys())
     changes = {k: v for k, v in changes.items() if k not in typed}  # the typed figure wins
-    changes = _no_falling_utilisation(answers, changes, audit)
     pins = dict(_pinned_cells(answers))
+    # The ramp check runs whenever the client has a say in utilisation: in this
+    # instruction, or pinned by an earlier one (a later run that restates nothing about
+    # it must still not leave Year 4 above a capped Year 5).
+    if any(c in changes or c in pins for c in _UTILISATION_CELLS):
+        changes = _no_falling_utilisation(
+            answers, {**{c: pins[c] for c in _UTILISATION_CELLS if c in pins}, **changes},
+            audit)
     for k, v in changes.items():
-        audit["changed_cells"][k] = {"from": answers.get(k), "to": v, "by": "instruction"}
+        # A figure restated at its current value is held (pinned) like a change, but only
+        # a real change is listed as one.
+        if answers.get(k) != v:
+            audit["changed_cells"][k] = {"from": answers.get(k), "to": v, "by": "instruction"}
         answers[k] = v
         pins[k] = v
     if pins:
