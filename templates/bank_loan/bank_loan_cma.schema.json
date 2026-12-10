@@ -44,7 +44,7 @@
         {
           "cell": "C6",
           "label": "Constitution (Proprietor / Partnership / Pvt Ltd)",
-          "hint": "",
+          "hint": "exactly as the client stated it: Proprietorship / Partnership Firm / LLP / Private Limited Company (\"partners\" or \"firm and its partners\" = Partnership Firm)",
           "default": null,
           "type": "text"
         },
@@ -100,7 +100,7 @@
         {
           "cell": "C14",
           "label": "Income Tax rate",
-          "hint": "match the constitution you filled at C6: a proprietorship or partnership is taxed at the individual/firm slab rates (effective rate typically 20-30% at these profit levels, not a flat corporate rate); use the actual corporate rate only for a Pvt Ltd / LLP",
+          "hint": "by the constitution at C6 (FY 2025-26, cess included): Partnership Firm or LLP 0.312 (30% + 4% cess); Private Limited Company 0.2517 (s.115BAA); Proprietorship = individual slab rates, i.e. the effective rate on the projected profit (nil up to Rs 12 lakh, about 0.22-0.30 for Rs 30 lakh-1 crore)",
           "default": null,
           "type": "percent"
         },

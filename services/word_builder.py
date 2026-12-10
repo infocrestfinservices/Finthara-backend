@@ -846,7 +846,9 @@ def _cover(doc, config, project):
         band_para(space_after=0)
     _bottom_rule(band_para(space_after=6), color="FFFFFF", size=4)
     band_para("CONFIDENTIAL", size=7, bold=True, space_after=2)
-    band_para(f"{config['label'].upper()} REPORT", size=7, bold=True, space_after=0)
+    _band_label = config["label"].upper()
+    band_para(_band_label if _band_label.endswith("REPORT") else f"{_band_label} REPORT",
+              size=7, bold=True, space_after=0)
 
     # ── the body ───────────────────────────────────────────────────────────────────
     body.paragraphs[0].text = ""
@@ -1041,6 +1043,61 @@ def _charts_annexure(doc, summary, numbering, segments=None):
     _charts_summary(doc, summary, segments)
 
 
+# Moves smaller than this (as a share of the starting value) read as "broadly flat".
+_FLAT_BAND = 0.02
+
+
+def _direction(first, last, band=_FLAT_BAND):
+    """'up', 'down' or 'flat', from the figures themselves, never assumed."""
+    if not first:
+        return "up" if last > 0 else ("down" if last < 0 else "flat")
+    change = (last - first) / abs(first)
+    return "up" if change > band else ("down" if change < -band else "flat")
+
+
+def _revenue_sentence(rev, pat=None):
+    """Revenue's five-year path in words that match its numbers: a fall is called a
+    fall. The report once said revenue "rises from ₹12.02 Cr to ₹9.95 Cr"."""
+    first, last = rev[0], rev[-1]
+    move = (last / first - 1) * 100 if first else 0
+    dips = [i + 2 for i in range(len(rev) - 1) if rev[i + 1] < rev[i] * (1 - _FLAT_BAND)]
+    way = _direction(first, last)
+    if way == "up" and not dips:
+        text = (f"Revenue rises from {_inr(first)} in Year 1 to {_inr(last)} in Year 5 "
+                f"({move:+.0f}% over the projection)")
+    elif way == "up":
+        text = (f"Revenue moves from {_inr(first)} in Year 1 to {_inr(last)} in Year 5 "
+                f"({move:+.0f}% overall), with a dip in Year "
+                f"{', '.join(map(str, dips))}")
+    elif way == "down":
+        text = (f"Revenue falls from {_inr(first)} in Year 1 to {_inr(last)} in Year 5 "
+                f"({move:+.0f}% over the projection); a declining top line needs to be "
+                f"explained against the capacity, pricing and demand assumptions")
+    else:
+        text = (f"Revenue holds broadly flat, at {_inr(first)} in Year 1 and {_inr(last)} "
+                f"in Year 5")
+    pat = [v for v in (pat or []) if isinstance(v, (int, float))]
+    if len(pat) >= 2:
+        pway = _direction(pat[0], pat[-1])
+        tail = {"up": "profit after tax grows over the same period",
+                "down": "profit after tax falls over the same period",
+                "flat": "profit after tax holds broadly steady"}[pway]
+        text += f", and {tail}"
+    return text + "."
+
+
+def _margin_sentence(first, last):
+    """Net margin's path in words that match its numbers."""
+    a, b = first * 100, last * 100
+    if b - a > 0.5:
+        return (f"Net profit margin improves from {a:.1f}% to {b:.1f}% of sales as fixed "
+                f"costs are spread over a larger turnover.")
+    if a - b > 0.5:
+        return (f"Net profit margin narrows from {a:.1f}% to {b:.1f}% of sales over the "
+                f"projection.")
+    return f"Net profit margin holds broadly steady at about {b:.1f}% of sales."
+
+
 def _charts_summary(doc, summary, segments):
     """A short read-out of what the charts show, drawn from the same figures."""
     cards = (summary or {}).get("cards") or {}
@@ -1050,9 +1107,7 @@ def _charts_summary(doc, summary, segments):
 
     rev = [v for v in series.get("Net Sales / Revenue", []) if isinstance(v, (int, float))]
     if len(rev) >= 2 and rev[0]:
-        lines.append(f"Revenue rises from {_inr(rev[0])} in Year 1 to {_inr(rev[-1])} in "
-                     f"Year 5, a {((rev[-1] / rev[0]) - 1) * 100:+.0f}% movement over the "
-                     f"projection, with EBITDA and profit after tax widening alongside it.")
+        lines.append(_revenue_sentence(rev, series.get("Profit After Tax")))
     dscr = [v for v in ratios.get("DSCR", []) if isinstance(v, (int, float))]
     if dscr:
         weak = [i + 1 for i, v in enumerate(dscr) if v < 1.20]
@@ -1067,9 +1122,7 @@ def _charts_summary(doc, summary, segments):
                          f"the 1.20 benchmark throughout.")
     npm = [v for v in ratios.get("Net Profit Margin", []) if isinstance(v, (int, float))]
     if len(npm) >= 2:
-        lines.append(f"Margins improve as fixed costs are spread over a larger turnover — "
-                     f"net profit margin moves from {npm[0] * 100:.1f}% to "
-                     f"{npm[-1] * 100:.1f}% of sales.")
+        lines.append(_margin_sentence(npm[0], npm[-1]))
     eb = [v for v in series.get("EBITDA", []) if isinstance(v, (int, float))]
     if rev and eb and rev[0]:
         lines.append(f"In Year 1, {100 - eb[0] / rev[0] * 100:.0f}% of every rupee of revenue "
@@ -1126,7 +1179,18 @@ def _assumptions_table(doc, rows, numbering):
     doc.add_paragraph()
 
 
-def _fmt_statement_value(label: str, v):
+def _fraction_row(label: str, vals) -> bool:
+    """Is a percentage row stored as 0-1 fractions? The workbook keeps utilisation and
+    break-even as fractions (0.40) under a "(%)" label, so "×100 already" printed 40% as
+    "0.40%". Decided on the WHOLE row: every figure within ±1.5 means fractions."""
+    low = label.lower()
+    if "%" not in low and "percent" not in low and "utili" not in low:
+        return False
+    nums = [v for v in vals if isinstance(v, (int, float))]
+    return bool(nums) and all(abs(v) <= 1.5 for v in nums)
+
+
+def _fmt_statement_value(label: str, v, fraction: bool = False):
     """Format one statement-table cell by what its ROW actually is, not just how big the
     number happens to be. The old magnitude-only guess (₹ if >= 1000, else a raw decimal)
     is right for money, but it silently mis-renders two other row types that share this
@@ -1145,6 +1209,8 @@ def _fmt_statement_value(label: str, v):
         return f"{v:,.0f}"
     # A row that names its own unit shows it, so a bare "12.50" is never left to be
     # guessed at: "(%)" rows are already ×100, "(x)" rows are ratios, "(days)" are days.
+    if fraction:
+        return _pct(v)
     if "(%)" in low:
         return f"{v:,.2f}%"
     if "(x)" in low:
@@ -1164,7 +1230,9 @@ def _statement_tables(doc, tables, numbering):
             if is_heading:
                 body.append(([label, "", "", "", "", ""], True))
             else:
-                body.append(([label] + [_fmt_statement_value(label, v) for v in vals], False))
+                frac = _fraction_row(label, vals)
+                body.append(([label] + [_fmt_statement_value(label, v, frac) for v in vals],
+                             False))
         _statement_table(doc, ["Particulars", "Year 1", "Year 2", "Year 3", "Year 4", "Year 5"],
                          body)
         # Every statement is explained beneath it — what it is and what these numbers
@@ -1313,7 +1381,8 @@ def _about_company(doc, project, numbering, *, new_page=False):
     bank = project.get("bank_name") or answers.get("bank_name")
     facts = [
         ("Name of the unit", project.get("title")),
-        ("Constitution / promoter", project.get("promoter_name")),
+        ("Constitution", answers.get("Assumptions!C6")),
+        ("Promoter", project.get("promoter_name")),
         ("Promoter's experience", project.get("promoter_experience")),
         ("Line of activity", project.get("sub_industry") or project.get("industry")),
         ("Industry", project.get("industry")),
@@ -1383,10 +1452,14 @@ def _proposal_sentence(project, bank=None):
             share = f" ({own / cost * 100:.0f}% of the cost)" if cost else ""
             s += f", of which {_inr(own)}{share} is the promoter's own contribution"
         if loan:
-            s += f" and {_inr(loan)} is the facility sought"
+            s += f" and {_inr(loan)} is the term loan sought"
             if bank:
                 s += f" from {bank}"
         s += "."
+        wc = _num(project.get("working_capital_facility"))
+        if wc:
+            s += (f" A working-capital (cash credit) limit of {_inr(wc)} is sought "
+                  f"separately, outside the project cost.")
     elif loan:
         s += f" The facility sought is {_inr(loan)}"
         s += f" from {bank}." if bank else "."
@@ -1403,11 +1476,16 @@ def _means_of_finance(project):
     if not cost:
         return []
     rows = [["Total cost of the project", _inr(cost), "100%"]]
-    for label, v in (("Promoter's contribution", own), ("Facility sought (loan)", loan)):
+    wc = _num(project.get("working_capital_facility"))
+    loan_label = "Term loan sought" if wc else "Facility sought (loan)"
+    for label, v in (("Promoter's contribution", own), (loan_label, loan)):
         if v:
             rows.append([label, _inr(v), f"{v / cost * 100:.1f}%"])
     if own and loan:
         rows.append(["Debt-equity ratio", f"{loan / own:.2f} : 1", "—"])
+    if wc:
+        rows.append(["Working-capital (cash credit) limit — outside the project cost",
+                     _inr(wc), "—"])
     return rows if len(rows) > 1 else []
 
 
@@ -1497,6 +1575,24 @@ _REF_KIND_ORDER = {"report": 0, "statistics": 0, "regulation": 0, "article": 1,
                    "website": 1, "book": 2}
 
 
+# Document names that say nothing until you know who published them: three entries
+# reading "Annual Report 2024-25" in bold looked like the same generic source repeated.
+_GENERIC_DOC = re.compile(r"^\s*(?:annual\s+report|economic\s+survey|annual\s+review|"
+                          r"year\s+book|yearbook|handbook|statistical\s+(?:year\s*book|"
+                          r"abstract)|outlook|fact\s*sheet)\b[\s\d\-–/.,]*$", re.I)
+
+
+def _reference_title(r: dict):
+    """(bold title, the fields to print after it). A generic document name leads with
+    its publisher - "Spices Board India — Annual Report 2024-25" - which then is not
+    repeated after it."""
+    title = str(r.get("title") or "").strip()
+    publisher = str(r.get("publisher") or "").strip()
+    if publisher and _GENERIC_DOC.match(title) and publisher.lower() not in title.lower():
+        return f"{publisher} — {title}", ("author", "year")
+    return title, ("author", "publisher", "year")
+
+
 def _references(doc, refs, numbering):
     """Closing References section — where the non-financial content came from.
 
@@ -1533,12 +1629,13 @@ def _references(doc, refs, numbering):
         n.font.size = Pt(9.5)
         n.font.color.rgb = INDIGO_DEEP
 
-        t = p.add_run(str(r["title"]))
+        title, keys = _reference_title(r)
+        t = p.add_run(title)
         t.bold = True
         t.font.size = Pt(9.5)
         t.font.color.rgb = INK
 
-        bits = [str(r[k]) for k in ("author", "publisher", "year") if r.get(k)]
+        bits = [str(r[k]) for k in keys if r.get(k)]
         if bits:
             m = p.add_run(". " + ", ".join(bits) + ".")
             m.font.size = Pt(9.5)
@@ -1626,6 +1723,10 @@ def _docx_bytes(doc) -> bytes:
 def _compose(model: dict, purpose_key: str, project: dict, toc=None, skip_toc=False,
              figures=None, tables=None):
     config = get_config(purpose_key)
+    # The unit's own name on the cover, footer and text — not the document's title
+    # ("Detailed Project Report for X" under a "CMA DATA" eyebrow mixed two report types).
+    from services.report_text import unit_name
+    project = {**project, "title": unit_name(project.get("title")) or project.get("title")}
     doc = Document()
     _set_base_font(doc)
     _page_footer(doc, title=str(project.get("title") or "Project Report"),

@@ -28,6 +28,7 @@ Only the CMA-family workbooks use these cells; a template without them is left a
 from __future__ import annotations
 
 import logging
+import re
 
 logger = logging.getLogger("financing_reconciler")
 
@@ -69,6 +70,27 @@ def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+# The cash-credit limit the client asks for (all eleven CMA workbooks, migrate_cc_limit.py).
+# Blank = no limit: the working-capital borrowing is the full MPBF, as before.
+_CC_LIMIT_CELL = "Assumptions!C56"
+
+
+def split_working_capital(cost, equity, loan) -> tuple:
+    """(term loan, cash-credit limit) from the client's stated figures.
+
+    A client asking for a term loan AND a cash credit gives the two together as "the
+    loan" (Verma Masala: ₹66 L + ₹90 L = ₹1.56 Cr against a ₹1.09 Cr project). The
+    project cost is funded by the term loan and the promoter; whatever the loan exceeds
+    that by is working-capital finance, outside the project cost. The ONE place this
+    rule lives: the workbook (reconcile_financing) and the report text
+    (generation_router._headline_finance) both call it."""
+    if (loan is not None and equity is not None and cost
+            and loan + equity > cost * 1.02 and cost - equity > 0):
+        term = cost - equity
+        return term, loan - term
+    return loan, 0.0
+
+
 def reconcile_financing(answers: dict, project) -> dict:
     """Return `answers` with the financing and cost-of-project cells made consistent
     with the client's stated figures. Mutates nothing the caller owns."""
@@ -82,6 +104,24 @@ def reconcile_financing(answers: dict, project) -> dict:
     loan = _num(getattr(project, "loan_amount", None))
     equity = _num(getattr(project, "own_contribution", None))
     stated_cost = _num(getattr(project, "project_cost", None))
+
+    # 0. The loan figure is the TOTAL bank finance asked for, and that can include a cash
+    #    credit limit that is not part of the project cost. Verma Masala asked for ₹1.56 Cr
+    #    = term loan ₹66 L + CC ₹90 L on a ₹1.09 Cr project with ₹43 L of own money, and
+    #    the whole ₹1.56 Cr went into the TERM LOAN cell — a term loan bigger than the
+    #    project it pays for. When loan + equity overshoot the stated cost, the excess is
+    #    working-capital finance; the term loan is what the cost leaves after equity.
+    term, cash_credit = split_working_capital(stated_cost, equity, loan)
+    if cash_credit:
+        logger.info("financing: loan %.0f + equity %.0f exceed the project cost %.0f; the "
+                    "excess %.0f is the cash-credit limit, term loan = %.0f",
+                    loan, equity, stated_cost, cash_credit, term)
+        loan = term
+        # 0b. ...and that excess is the CC limit the client asked for: the workbook keeps
+        #     the working-capital borrowing within it (Form_V_MPBF row 11).
+        out[_CC_LIMIT_CELL] = round(cash_credit, 2)
+    else:
+        out.pop(_CC_LIMIT_CELL, None)
 
     # 1. the client's own financing figures win
     if loan is not None:
@@ -159,6 +199,51 @@ _SECOND_COST_CELL = "Assumptions!C27"              # power & fuel / kitchen fuel
 _SECOND_COST_ESCALATION_CELL = "Assumptions!C28"
 
 
+def _is_capacity(project) -> bool:
+    """Is row 18 capacity UTILISATION (capacity family) rather than a growth index?
+    Same rule as reconcile_drivers: anything not volume_price is the capacity layout."""
+    try:
+        from financial_engine.industry_calc.operating_models import family_of
+        return family_of(getattr(project, "industry", "") or "") != "volume_price"
+    except Exception:
+        return True
+
+
+def _normalise_utilisation(out: dict) -> None:
+    """Capacity utilisation C18:G18 as 0-1 fractions, the client's ramp kept as given.
+
+    Only unit slips are corrected: 40 (meant 40%) -> 0.40; a value just over 1 (a plant
+    cannot run above 100%) -> 1.0; zero, negative or absurd -> the year before, or the
+    conventional ramp for that year when there is none."""
+    prev = None
+    for i, cell in enumerate(_GROWTH_CELLS):
+        v = _num(out.get(cell))
+        if v is None:
+            continue
+        if 0 < v <= 1:
+            fixed = v
+        elif 1 < v <= 1.5:
+            fixed = 1.0
+        elif 1.5 < v <= 100:
+            fixed = round(v / 100.0, 4)
+        else:
+            fixed = prev if prev else _DEFAULT_UTILISATION[i]
+        if fixed != v:
+            logger.info("utilisation: %s = %s is not a 0-1 fraction; using %s", cell, v, fixed)
+            out[cell] = fixed
+        prev = fixed
+
+
+def steady_utilisation(out: dict) -> float | None:
+    """The utilisation the plant settles at: the highest of Years 2-5, or Year 1 when
+    those are blank. Viability and sizing are judged here, not on the ramp-up year."""
+    later = [v for v in (_num(out.get(c)) for c in _GROWTH_CELLS[1:]) if v and 0 < v <= 1]
+    if later:
+        return max(later)
+    y1 = _num(out.get(_GROWTH_Y1_CELL))
+    return y1 if y1 and y1 > 0 else None
+
+
 def reconcile_working_capital(answers: dict, project) -> dict:
     """Clamp AI-filled working-capital inputs that come back with absurd units/scale.
 
@@ -193,40 +278,49 @@ def reconcile_working_capital(answers: dict, project) -> dict:
                         cell, v, default)
             out[cell] = default
 
-    # 2. The growth-index row. Year 1 is the base year and must be ~1.0; a value like
-    #    0.1875 scales the whole first year to a fraction of itself.
-    g = _num(out.get(_GROWTH_Y1_CELL))
-    if g is not None and not (0.5 <= g <= 1.5):
-        logger.info("working-capital: Year-1 growth index %s reset to 1.0 (base year)", g)
-        out[_GROWTH_Y1_CELL] = 1.0
+    # 2. Row 18. On the CAPACITY family (the manufacturing / Bank Loan workbook) it is
+    #    capacity UTILISATION, not a growth index: a new plant at 40% in Year 1 is the
+    #    client's real ramp. Resetting it to 1.0 shipped Verma Masala at 100% in Year 1 and
+    #    55% in Year 2 — revenue fell ₹12.0 Cr -> ₹6.8 Cr on a ramp the client never gave.
+    #    There the row is only put into fraction form; the growth-index rules below are
+    #    for the volume_price family alone.
+    if _is_capacity(project):
+        _normalise_utilisation(out)
+    else:
+        # 2. The growth-index row. Year 1 is the base year and must be ~1.0; a value like
+        #    0.1875 scales the whole first year to a fraction of itself.
+        g = _num(out.get(_GROWTH_Y1_CELL))
+        if g is not None and not (0.5 <= g <= 1.5):
+            logger.info("working-capital: Year-1 growth index %s reset to 1.0 (base year)", g)
+            out[_GROWTH_Y1_CELL] = 1.0
 
-    # 2b. Years 2-5 were never guarded, and that is a worse hole than the year-1 one.
-    #     The row is a CUMULATIVE index against year 1 — year 3 of a business growing 15% a
-    #     year reads 1.32. The fill kept writing the year-on-year RATE instead: 0.15 where
-    #     1.15 was meant. Nothing caught it, and the model then read year 2 as 15% of year
-    #     1 — revenue "grew" from ₹1.29 Cr to ₹21 L, net margin came out at −364% and DSCR
-    #     at −2.67x, on a business whose inputs were perfectly reasonable. Two live reports
-    #     went out like that.
-    #
-    #     A value under the ceiling is read as the rate it plainly is and compounded onto
-    #     the year before it, so the promoter's intended 15% a year is what the model gets.
-    prev = _num(out.get(_GROWTH_Y1_CELL)) or 1.0
-    for cell in _GROWTH_CELLS[1:]:
-        v = _num(out.get(cell))
-        if v is None:
-            continue
-        if 0 < v < _GROWTH_RATE_CEILING:
-            fixed = round(prev * (1 + v), 4)
-            logger.info("growth index: %s = %s is a growth RATE, not an index; "
-                        "compounding to %s", cell, v, fixed)
-            out[cell] = fixed
-        elif v <= 0:
-            # Zero or negative cannot be an index at all — hold the previous year flat
-            # rather than collapse the projection to nothing.
-            logger.info("growth index: %s = %s is not a valid index; holding at %s",
-                        cell, v, prev)
-            out[cell] = prev
-        prev = _num(out.get(cell)) or prev
+        # 2b. Years 2-5 were never guarded, and that is a worse hole than the year-1 one.
+        #     The row is a CUMULATIVE index against year 1 — year 3 of a business growing 15% a
+        #     year reads 1.32. The fill kept writing the year-on-year RATE instead: 0.15 where
+        #     1.15 was meant. Nothing caught it, and the model then read year 2 as 15% of year
+        #     1 — revenue "grew" from ₹1.29 Cr to ₹21 L, net margin came out at −364% and DSCR
+        #     at −2.67x, on a business whose inputs were perfectly reasonable. Two live reports
+        #     went out like that.
+        #
+        #     A value under the ceiling is read as the rate it plainly is and compounded onto
+        #     the year before it, so the promoter's intended 15% a year is what the model gets.
+        prev = _num(out.get(_GROWTH_Y1_CELL)) or 1.0
+        for cell in _GROWTH_CELLS[1:]:
+            v = _num(out.get(cell))
+            if v is None:
+                continue
+            if 0 < v < _GROWTH_RATE_CEILING:
+                fixed = round(prev * (1 + v), 4)
+                logger.info("growth index: %s = %s is a growth RATE, not an index; "
+                            "compounding to %s", cell, v, fixed)
+                out[cell] = fixed
+            elif v <= 0:
+                # Zero or negative cannot be an index at all — hold the previous year flat
+                # rather than collapse the projection to nothing.
+                logger.info("growth index: %s = %s is not a valid index; holding at %s",
+                            cell, v, prev)
+                out[cell] = prev
+            prev = _num(out.get(cell)) or prev
 
     # 3. Gross margin is a 0-1 fraction — but ONLY for the volume-price family; for the
     #    capacity family C25 is a per-unit raw-material cost and must never be touched.
@@ -352,7 +446,10 @@ def reconcile_identity(answers: dict, project) -> dict:
     activity_value = (getattr(project, "sub_industry", None)
                        or getattr(project, "industry", None)
                        or getattr(project, "project_description", None))
-    for cell, value in ((_NAME_CELL, getattr(project, "title", None)),
+    # The unit's NAME, not the document's title ("Detailed Project Report for X" -> "X").
+    from services.report_text import unit_name
+    title = getattr(project, "title", None)
+    for cell, value in ((_NAME_CELL, unit_name(title) if title else None),
                         (_ACTIVITY_CELL, activity_value)):
         if isinstance(value, str) and value.strip():
             v = value.strip()
@@ -474,6 +571,11 @@ def reconcile_scale(answers: dict, project=None) -> dict:
     out = dict(answers)
     cap = _num(out.get(_CAPACITY))
     util = _num(out.get(_UTIL_Y1)) or 1.0
+    if _is_capacity(project):
+        # Year 1 is the ramp, kept as the client gave it (see reconcile_working_capital);
+        # sizing the plant on a 40% ramp year would inflate it 2.5x for the years that
+        # follow. Size it on the utilisation it settles at.
+        util = steady_utilisation(out) or util
     price = _num(out.get(_PRICE))
     if not cap or not price or cap <= 0 or price <= 0 or util <= 0:
         return out
@@ -1374,3 +1476,413 @@ def financing_check(answers: dict, project) -> dict:
         "ties": abs(sources - uses) <= 0.02 * max(sources, uses, 1),
         "stated_project_cost": _num(getattr(project, "project_cost", None)),
     }
+
+
+# ── Cost of project tie-out (capacity / Bank Loan workbook) ─────────────────────────────
+# The workbook's own identity (Assumptions K block):
+#     fixed assets (C42+C43+C45+C47) + pre-operative (C79) + WC margin money (C80)
+#         = TOTAL PROJECT COST  must equal  term loan (C8) + promoter's capital (C9).
+# reconcile_financing sizes the fixed assets to the WHOLE project cost, and the workbook
+# then adds the margin money on top: Verma Masala's ₹1.09 Cr project (which already
+# included ₹38 L of margin money) came out at ₹1.98 Cr, with ₹1.09 Cr of "fixed assets"
+# that the client never had. The margin money is a formula (bank margin x Year-1 current
+# assets), so it is estimated here from the same inputs and taken out of the fixed assets.
+_PREOP_CELL = "Assumptions!C79"
+_DEPRECIATION_RATES = {"Assumptions!C43": "Assumptions!C44",
+                       "Assumptions!C45": "Assumptions!C46",
+                       "Assumptions!C47": "Assumptions!C48"}
+_STREAM_ROWS = (66, 67, 68, 69)
+# Below this share of the funded total, the "fixed assets" left after the margin would be
+# a fiction too: the client's figures do not fund the margin at all. Leave the assets
+# alone then; the check cell shows the funding gap, which is the honest finding.
+_MIN_FIXED_ASSET_SHARE = 0.25
+
+
+def _n0(out: dict, cell: str) -> float:
+    return _num(out.get(cell)) or 0.0
+
+
+def estimate_wc_margin(out: dict) -> float | None:
+    """The workbook's Year-1 margin money ('WC & CC-OD Limit'!C10 = bank margin x total
+    current assets, Form IV), computed from the input cells. None when the inputs are
+    not there to compute it."""
+    year = _year_economics(out, _n0(out, _UTIL_Y1))
+    return None if year is None else year["margin_money"]
+
+
+def _year_economics(out: dict, util: float, year: int = 0) -> dict | None:
+    """One year's sales, costs and current assets at the given utilisation, from the
+    input cells, each price and cost escalated by its own rate for `year` years (0 =
+    Year 1). None when the inputs are not there to compute it."""
+    cap, price = _n0(out, _CAPACITY), _n0(out, _PRICE)
+    if cap <= 0 or util <= 0 or price <= 0:
+        return None
+
+    def esc(cell):
+        return (1 + _n0(out, cell)) ** year if year else 1.0
+
+    units = cap * min(util, 1.0)
+    sales = units * price
+    for r in _STREAM_ROWS:
+        sales += _n0(out, f"Assumptions!C{r}") * util * _n0(out, f"Assumptions!D{r}")
+    sales *= esc("Assumptions!C24")
+    raw_material = units * _n0(out, "Assumptions!C25") * esc("Assumptions!C26")
+    hc, rate = _num(out.get("Assumptions!D32")), _num(out.get("Assumptions!E32"))
+    wages_m = hc * rate if hc is not None and rate is not None else _n0(out, "Assumptions!C32")
+    depreciation = sum(_n0(out, a) * _n0(out, r) for a, r in _DEPRECIATION_RATES.items())
+    cost_of_production = (raw_material
+                          + units * (_n0(out, "Assumptions!C27") * esc("Assumptions!C28")
+                                     + _n0(out, "Assumptions!C29") * esc("Assumptions!C30"))
+                          + 12 * (wages_m * esc("Assumptions!C33")
+                                  + _n0(out, "Assumptions!C34") * esc("Assumptions!C35")
+                                  + _n0(out, "Assumptions!C36") * esc("Assumptions!C37"))
+                          + depreciation)
+    days = {c: _num(out.get(c)) for c in _WC_DAY_CELLS}
+    days = {c: (v if v is not None else _WC_DAY_CELLS[c]) for c, v in days.items()}
+    current_assets = (raw_material * days["Assumptions!C50"] / 365
+                      + cost_of_production * days["Assumptions!C51"] / 365
+                      + sales * days["Assumptions!C52"] / 365
+                      + _n0(out, "Assumptions!C54"))
+    margin = _num(out.get("Assumptions!C55"))
+    margin = 0.25 if margin is None or not (0 < margin < 1) else margin
+    return {"sales": sales, "cost_of_production": cost_of_production,
+            "depreciation": depreciation, "current_assets": current_assets,
+            "margin_money": margin * current_assets,
+            "bank_finance": (1 - margin) * current_assets}
+
+
+def reconcile_cost_of_project(answers: dict, project) -> dict:
+    """Size the fixed assets so the cost of project ties to the means of finance.
+
+    fixed assets = (term loan + promoter's capital) - pre-operative - margin money,
+    keeping the AI's split between land, building, plant and furniture. Depreciation
+    feeds the margin money (finished-goods stock is valued at cost of production), so
+    the solve is repeated until it settles. Capacity family only; runs once the volume
+    has settled, since the margin money depends on it."""
+    if not isinstance(answers, dict) or not _is_capacity(project):
+        return answers
+    out = dict(answers)
+    funded = _n0(out, _LOAN_CELL) + _n0(out, _EQUITY_CELL)
+    current = {c: _n0(out, c) for c, _, _ in _ASSET_CELLS}
+    if funded <= 0 or sum(current.values()) <= 0:
+        return out
+    target = None
+    for _ in range(8):
+        margin = estimate_wc_margin(out)
+        if margin is None:
+            return answers
+        target = funded - _n0(out, _PREOP_CELL) - margin
+        if target < funded * _MIN_FIXED_ASSET_SHARE:
+            logger.info("cost of project: loan + equity %.0f leave only %.0f for fixed assets "
+                        "after the margin money %.0f; assets left as filled (funding gap)",
+                        funded, target, margin)
+            return answers
+        total = sum(_n0(out, c) for c, _, _ in _ASSET_CELLS)
+        if abs(total - target) <= 1.0:
+            break
+        for c, _, _ in _ASSET_CELLS:
+            out[c] = round(_n0(out, c) * target / total, 2)
+    before = sum(current.values())
+    if abs(before - target) > max(1.0, before * 0.0005):
+        logger.info("cost of project: fixed assets %.0f -> %.0f so that fixed assets + "
+                    "pre-operative + margin money (~%.0f) = loan + equity %.0f",
+                    before, target, margin, funded)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Constitution and income-tax rate (every CMA workbook: Assumptions!C6 / C14)
+# ---------------------------------------------------------------------------
+# The P&L taxes each month's profit at ONE flat rate, C14. The AI picked it, and picked
+# 25% (a company's rate) for a partnership firm it had also mislabelled a proprietorship.
+# Both are facts of law, not judgement: the constitution comes from the client's own
+# words, and the rate follows from it.
+
+_TAX_CELL = "Assumptions!C14"
+_CESS = 0.04
+# FY 2025-26. A partnership firm or LLP: a flat 30%, plus a 12% surcharge above Rs 1 crore.
+_FIRM_RATE, _FIRM_SURCHARGE, _FIRM_SURCHARGE_FROM = 0.30, 0.12, 10_000_000
+# A domestic company under s.115BAA (22% + a flat 10% surcharge + cess = 25.17%), the
+# regime a new private limited company takes.
+_COMPANY_RATE = round(0.22 * 1.10 * (1 + _CESS), 4)
+# A proprietor is taxed as an individual: new-regime slabs (the default regime), a
+# s.87A rebate that wipes out the tax up to Rs 12 lakh, and surcharge on large incomes.
+_INDIVIDUAL_SLABS = ((400_000, 0.0), (800_000, 0.05), (1_200_000, 0.10),
+                     (1_600_000, 0.15), (2_000_000, 0.20), (2_400_000, 0.25),
+                     (float("inf"), 0.30))
+_REBATE_LIMIT = 1_200_000
+_INDIVIDUAL_SURCHARGE = ((20_000_000, 0.25), (10_000_000, 0.15), (5_000_000, 0.10))
+_MAX_TAX_RATE = 0.40          # above any Indian rate: a figure past it is a typo
+
+_CONSTITUTION_LABEL = {"proprietorship": "Proprietorship",
+                       "partnership": "Partnership Firm",
+                       "llp": "LLP",
+                       "company": "Private Limited Company"}
+# Phrases in which the client states its OWN constitution. Checked in this order, each
+# match blanked before the next pattern runs, so "limited liability partnership" is an
+# LLP and never also a partnership. Deliberately narrow: free text is full of other
+# parties ("we supply ITC Ltd", "a distribution partnership with D-Mart", "channel
+# partners"), and a customer's name must never re-classify the borrower.
+_CONSTITUTION_PATTERNS = (
+    ("llp", r"\bllp\b|\blimited\s+liability\s+partnership\b"),
+    ("company", r"\b(?:we\s+are|we're|it\s+is|it's|is|registered\s+as|incorporated\s+as)"
+                r"\s+an?\s+(?:private\s+limited|pvt\.?\s*ltd\.?|public\s+limited|limited"
+                r"|one\s+person)\s+company\b"
+                r"|\bincorporated\s+under\s+the\s+companies\s+act\b"),
+    ("partnership", r"\bpartnership\s+(?:firm|deed|concern|business)\b"
+                    r"|\b(?:is|are|as)\s+an?\s+(?:registered\s+)?partnership\b(?!\s+with)"
+                    r"|\bpartners'?\s+(?:contribution|capital|share)"
+                    r"|\b(?:both|two|three|four|five|\d)\s+partners\b"),
+    ("proprietorship", r"\bproprietor(?:ship)?\b|\bproprietary\s+concern\b"
+                       r"|\bsole\s+(?:proprietor|owner|trader)\b"),
+)
+# The unit's own NAME may carry its form ("Shree Agro Pvt Ltd").
+_COMPANY_NAME = re.compile(r"\b(?:pvt\.?\s*ltd|private\s+limited|ltd|limited)\.?\s*$")
+# Our question about the constitution: the reply to it is the plainest statement there is.
+_CONSTITUTION_QUESTION = re.compile(
+    r"proprietor|partnership|constitution|private\s+limited|pvt|\bllp\b|legal\s+(?:form|"
+    r"structure|entity|status)|type\s+of\s+(?:entity|business\s+entity|firm|organi[sz]ation)"
+    r"|registered\s+as", re.I)
+# A label cell is short, so a bare word is safe there in a way it is not in free text.
+_LABEL_WORDS = (("llp", ("llp", "liability partnership")),
+                ("company", ("pvt", "private limited", "ltd", "limited", "company")),
+                ("partnership", ("partner",)),
+                ("proprietorship", ("proprietor", "sole", "individual")))
+_NEGATED = re.compile(r"\b(?:not|no|isn'?t|nor|instead\s+of|rather\s+than)\b(?P<rest>[^.;,!?\n]*)$")
+
+
+def _negated(text: str, start: int) -> bool:
+    """Is the match at `start` negated ("not a proprietorship")? A "but" in between
+    ends the negation ("not a proprietorship but a partnership")."""
+    m = _NEGATED.search(text[max(0, start - 40):start])
+    return bool(m) and not re.search(r"\bbut\b", m.group("rest"))
+
+
+def constitution_hits(text: str) -> dict:
+    """Count, per constitution, the phrases in `text` that state the client's own."""
+    text = (text or "").lower()
+    hits = {}
+    for kind, pattern in _CONSTITUTION_PATTERNS:
+        for m in list(re.finditer(pattern, text)):
+            if not _negated(text, m.start()):
+                hits[kind] = hits.get(kind, 0) + 1
+        text = re.sub(pattern, lambda m: " " * len(m.group(0)), text)
+    return hits
+
+
+def _kind_of_label(value) -> str | None:
+    label = str(value or "").lower()
+    for kind, words in _LABEL_WORDS:
+        if any(w in label for w in words):
+            return kind
+    return None
+
+
+def _brief_pairs(brief: str) -> list[tuple[str, str]]:
+    """The intake chat as (our question, the client's answer) pairs. A question is one
+    line ("Q: ..."); the answer is everything after "A: " up to the next question."""
+    pairs, q, a = [], "", None
+    for line in (brief or "").splitlines():
+        if line.startswith("Q: "):
+            if a is not None:
+                pairs.append((q, a))
+            q, a = line[3:], None
+        elif line.startswith("A: "):
+            if a is not None:
+                pairs.append((q, a))
+                q = ""
+            a = line[3:]
+        elif a is not None:
+            a += "\n" + line
+    if a is not None:
+        pairs.append((q, a))
+    return pairs
+
+
+def _decided(hits: dict) -> str | None:
+    """The constitution `hits` settle on: one that outnumbers all the others together."""
+    if not hits:
+        return None
+    kind, count = max(hits.items(), key=lambda kv: kv[1])
+    return kind if count > sum(hits.values()) - count else None
+
+
+def stated_constitution(answers: dict, project) -> str | None:
+    """The constitution the client's own words establish, or None when they do not
+    settle it. In order: the reply to our constitution question; the unit's name; the
+    client's phrases about itself anywhere in what it wrote (never our questions, which
+    name every constitution)."""
+    answers = answers or {}
+    brief = answers.get("client_brief")
+    pairs = _brief_pairs(brief) if isinstance(brief, str) else []
+    direct = {}
+    for q, a in pairs:
+        if _CONSTITUTION_QUESTION.search(q):
+            reply = a.strip().lower()[:160]
+            kind = _decided(constitution_hits(reply)) or (
+                _kind_of_label(reply) if len(reply) <= 40 else None)
+            if not kind and re.match(r"(?:yes|yeah|yep|haan|han|ji|correct|right)\b", reply):
+                # "Is it a partnership firm?" - "Yes": the question names the one form
+                named = {k for k, words in _LABEL_WORDS if any(w in q.lower() for w in words)}
+                kind = named.pop() if len(named) == 1 else None
+            if kind:
+                direct[kind] = direct.get(kind, 0) + 1
+    if _decided(direct):
+        return _decided(direct)
+
+    title = str(getattr(project, "title", "") or "").strip().lower()
+    if _COMPANY_NAME.search(title):
+        return "llp" if re.search(r"\bllp\b", title) else "company"
+    if re.search(r"\bllp\s*$", title):
+        return "llp"
+
+    parts = [str(getattr(project, "project_description", "") or "")]
+    parts.extend(a for _, a in pairs)
+    for key, value in answers.items():
+        if isinstance(value, str) and "!" not in key and not key.startswith("_") \
+                and key != "client_brief":
+            parts.append(value)
+    return _decided(constitution_hits("\n".join(parts)))
+
+
+def individual_tax(income: float) -> float:
+    """Income tax + surcharge + cess for an individual, new regime, FY 2025-26."""
+    if income <= _REBATE_LIMIT:
+        return 0.0
+    tax, low = 0.0, 0.0
+    for high, rate in _INDIVIDUAL_SLABS:
+        if income > low:
+            tax += (min(income, high) - low) * rate
+        low = high
+    tax = min(tax, income - _REBATE_LIMIT)           # marginal relief at the rebate edge
+    for floor, surcharge in _INDIVIDUAL_SURCHARGE:
+        if income > floor:
+            tax *= 1 + surcharge
+            break
+    return tax * (1 + _CESS)
+
+
+def firm_tax(income: float) -> float:
+    if income <= 0:
+        return 0.0
+    surcharge = _FIRM_SURCHARGE if income > _FIRM_SURCHARGE_FROM else 0.0
+    return income * _FIRM_RATE * (1 + surcharge) * (1 + _CESS)
+
+
+def _term_loan_interest(out: dict) -> list[float]:
+    """Interest on the term loan in each of the five years: equal instalments after the
+    moratorium, interest on the balance outstanding."""
+    loan, rate = _n0(out, _LOAN_CELL), _n0(out, "Assumptions!C10")
+    tenure = int(_n0(out, "Assumptions!C11")) or 60
+    moratorium = min(int(_n0(out, "Assumptions!C12")), tenure - 1)
+    instalment = loan / max(tenure - moratorium, 1)
+    years, balance = [0.0] * 5, loan
+    for month in range(60):
+        years[month // 12] += balance * rate / 12
+        if moratorium <= month < tenure:
+            balance = max(balance - instalment, 0.0)
+    return years
+
+
+def estimate_annual_pbt(out: dict) -> list[float] | None:
+    """Profit before tax in each of the five years, from the input cells: sales and costs
+    at that year's utilisation, depreciation, and interest on the term loan and on the
+    bank's share of the current assets. A planning estimate, close enough to choose an
+    effective slab rate from. None when the inputs are not there."""
+    interest_tl = _term_loan_interest(out)
+    wc_rate = _n0(out, "Assumptions!C13")
+    selling = _n0(out, _SELLING_PCT)
+    profits = []
+    for i, col in enumerate("CDEFG"):
+        util = _num(out.get(f"Assumptions!{col}18"))
+        year = _year_economics(out, util, i) if util else None
+        if year is None:
+            return None
+        admin = 12 * _n0(out, "Assumptions!C38") * (1 + _n0(out, "Assumptions!C39")) ** i
+        profits.append(year["sales"] * (1 - selling) - year["cost_of_production"] - admin
+                       - interest_tl[i] - year["bank_finance"] * wc_rate)
+    return profits
+
+
+def _effective_rate(profits: list[float], tax_fn) -> float | None:
+    taxable = sum(p for p in profits if p > 0)
+    if taxable <= 0:
+        return None
+    return sum(tax_fn(p) for p in profits if p > 0) / taxable
+
+
+def reconcile_tax(answers: dict, project, estimate_profit: bool = True) -> dict:
+    """Set the constitution from the client's words, and the tax rate from the law.
+
+    - Constitution (C6): what the client said wins over the AI's guess; when the client
+      never said, the AI's label stands.
+    - Tax rate (C14): a firm / LLP pays 30% + cess (+ surcharge above Rs 1 crore), a
+      company 25.17% (s.115BAA); a proprietor pays individual slab rates, so the rate is
+      the effective one on the profits this model projects. Where those profits cannot
+      be estimated (the industry workbooks lay their volume cells out differently), the
+      AI's rate is kept, only clamped into a legal range.
+    """
+    if not isinstance(answers, dict):
+        return answers
+    out = dict(answers)
+    stated = stated_constitution(out, project)
+    current = _kind_of_label(out.get(_CONSTITUTION_CELL))
+    if stated and stated != current:
+        logger.info("tax: constitution %r -> %r (the client's own words)",
+                    out.get(_CONSTITUTION_CELL), _CONSTITUTION_LABEL[stated])
+        out[_CONSTITUTION_CELL] = _CONSTITUTION_LABEL[stated]
+    kind = stated or current
+
+    profits = estimate_annual_pbt(out) if estimate_profit else None
+    rate = None
+    if kind == "company":
+        rate = _COMPANY_RATE
+    elif kind in ("partnership", "llp"):
+        rate = (_effective_rate(profits, firm_tax) if profits else None) \
+            or _FIRM_RATE * (1 + _CESS)
+    elif kind == "proprietorship" and profits:
+        # None when no year shows a profit: the AI's rate is kept (clamped) below rather
+        # than a 0% that would flatter the model if this estimate is the one that is off.
+        rate = _effective_rate(profits, individual_tax)
+
+    before = _num(out.get(_TAX_CELL))
+    if rate is None:
+        if before is None:
+            return out
+        rate = before
+        if rate > 1.5:                # entered as 25 rather than 0.25
+            rate = rate / 100
+        rate = min(max(rate, 0.0), _MAX_TAX_RATE)
+    rate = round(rate, 4)
+    if before is None or abs(before - rate) > 1e-6:
+        logger.info("tax: %s rate %s -> %.4f", kind or "unknown constitution", before, rate)
+        out[_TAX_CELL] = rate
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Capacity unit (manufacturing workbook: Assumptions!H16 / H23)
+# ---------------------------------------------------------------------------
+# H16 and H23 are plain text labels beside the capacity and the price ("units p.a.",
+# "₹/unit"); no formula reads them. The client says "600 MT per annum", and the report
+# printed a bare "600". Only the label text changes, never a number or a formula.
+_CAPACITY_UNIT_CELL = "Assumptions!H16"
+_PRICE_UNIT_CELL = "Assumptions!H23"
+
+
+def reconcile_capacity_unit(answers: dict, project) -> dict:
+    """Write the client's own capacity unit beside the capacity and the price."""
+    if not isinstance(answers, dict):
+        return answers
+    from services.report_text import capacity_unit
+    parts = [str(getattr(project, "project_description", "") or "")]
+    parts.extend(v for k, v in answers.items()
+                 if isinstance(v, str) and "!" not in k and not k.startswith("_"))
+    unit = capacity_unit("\n".join(parts), answers.get(_CAPACITY))
+    if not unit:
+        return answers
+    out = dict(answers)
+    out[_CAPACITY_UNIT_CELL] = f"{unit} p.a."
+    out[_PRICE_UNIT_CELL] = f"₹/{unit}"
+    logger.info("capacity unit: %s (from the client's words)", unit)
+    return out

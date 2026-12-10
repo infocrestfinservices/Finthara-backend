@@ -22,7 +22,7 @@ Industry: {industry}{sub}
 Location: {location}, {country}
 Target market: {target_market}
 Description: {description}
-Project cost: {project_cost}   Promoter contribution: {own_contribution}   Loan: {loan}
+Project cost: {project_cost}   Promoter contribution: {own_contribution}   Loan: {loan}{wc}
 {figures}
 Explain in full how THIS business makes money:
 - what exactly is sold and to whom;
@@ -40,7 +40,32 @@ never expand a rounded figure into its raw decimals, and never write a ratio or 
 percentage to more than two decimal places. 4-6 substantial paragraphs. Markdown: use "## " for
 a sub-heading and "- " for a bullet. Do not write a heading for the section itself, do not
 write a conclusion, and do not repeat the executive summary.
+{finished_rules}"""
+
+# Shared by both section writers: the report is a finished bank document whose words
+# must match its numbers (Verma Masala, Dec 2026: a falling revenue was "moderated", a
+# loan that included the cash credit "needed reconciliation", and a regenerated report
+# described its own "earlier draft").
+_FINISHED_RULES = """- Describe every trend exactly as the figures show it: a fall is a fall and is
+  called one. Never present a decline as "moderated", "consolidating" or growth, and never
+  say margins improve unless the figures above show them rising.
+- This is a finished bank document. Give each figure as one correct number; never write
+  that figures "need reconciliation" or "do not tie", and never mention an earlier draft,
+  a previous version or a correction.
+- A working-capital (cash credit) limit, where given, is separate from the project cost;
+  never compare it with the project cost.
 """
+
+
+def _wc_text(project: dict) -> str:
+    wc = project.get("working_capital_facility")
+    return (f"   Working-capital (cash credit) limit, outside the project cost: {_money(wc)}"
+            if wc else "")
+
+
+def _name(project: dict) -> str:
+    from services.report_text import unit_name
+    return unit_name(project.get("title")) or "the business"
 
 
 _CARD_LABELS = {
@@ -107,7 +132,7 @@ def business_model_agent(project: dict, financial_summary: dict = None) -> str:
     figures = _figure_block((financial_summary or {}).get("cards") or {})
     try:
         out = invoke_llm(_PROMPT.format(
-            title=project.get("title") or "the business",
+            title=_name(project),
             industry=project.get("industry") or "N/A",
             sub=f" ({project['sub_industry']})" if project.get("sub_industry") else "",
             location=project.get("location") or "N/A",
@@ -117,6 +142,8 @@ def business_model_agent(project: dict, financial_summary: dict = None) -> str:
             project_cost=_money(project.get("project_cost")),
             own_contribution=_money(project.get("own_contribution")),
             loan=_money(project.get("loan_amount")),
+            wc=_wc_text(project),
+            finished_rules=_FINISHED_RULES,
             figures=figures,
         ))
         return (out or "").strip()
@@ -139,7 +166,7 @@ Industry: {industry}{sub}
 Location: {location}, {country}
 Target market: {target_market}
 Description: {description}
-Project cost: {project_cost}   Promoter contribution: {own_contribution}   Loan sought: {loan}
+Project cost: {project_cost}   Promoter contribution: {own_contribution}   Loan sought: {loan}{wc}
 {figures}
 {existing}
 Write a FULL PAGE — {target} words or more, in 5 to 7 substantial paragraphs. Cover, in this
@@ -156,7 +183,7 @@ Rules:
 - Continuous professional prose. No headings, no bullet lists, no tables, no markdown.
 - Do not write the words "Executive Summary" — the heading is added for you.
 - Do not close with a "Conclusion" or a recommendation heading; the report has its own.
-"""
+{finished_rules}"""
 
 
 def exec_summary_agent(project: dict, financial_summary: dict = None,
@@ -175,7 +202,7 @@ def exec_summary_agent(project: dict, financial_summary: dict = None,
     ) if prior else ""
     try:
         out = invoke_llm(_EXEC_PROMPT.format(
-            title=project.get("title") or "the business",
+            title=_name(project),
             industry=project.get("industry") or "N/A",
             sub=f" ({project['sub_industry']})" if project.get("sub_industry") else "",
             location=project.get("location") or "N/A",
@@ -185,6 +212,8 @@ def exec_summary_agent(project: dict, financial_summary: dict = None,
             project_cost=_money(project.get("project_cost")),
             own_contribution=_money(project.get("own_contribution")),
             loan=_money(project.get("loan_amount")),
+            wc=_wc_text(project),
+            finished_rules=_FINISHED_RULES,
             figures=_figure_block((financial_summary or {}).get("cards") or {}),
             existing=prior_block,
             target=EXEC_TARGET_WORDS,

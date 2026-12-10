@@ -37,6 +37,7 @@ def _project_summary(project: dict) -> str:
     answers = project.get("purpose_answers") or {}
     # Drop internal control keys from the answers we show the model.
     answers = {k: v for k, v in answers.items() if "!" not in k and not k.startswith("_")}
+    brief = str(answers.pop(CLIENT_BRIEF_KEY, "") or "").strip()
     lines = [
         f"Business name: {project.get('title')}",
         f"Industry: {project.get('industry')} / {project.get('sub_industry')}",
@@ -48,11 +49,22 @@ def _project_summary(project: dict) -> str:
         f"Total project cost: {project.get('project_cost')}",
         f"Own contribution / equity: {project.get('own_contribution')}",
         f"Loan / funding: {project.get('loan_amount')}",
+        *([f"Working-capital (cash credit) limit, outside the project cost: "
+           f"{project.get('working_capital_facility')}"]
+          if project.get("working_capital_facility") else []),
         f"Purpose: {project.get('purpose')}",
     ]
     if answers:
         lines.append("Questionnaire answers: " + json.dumps(answers))
+    if brief:
+        lines.append("\nTHE CLIENT'S OWN WORDS FROM THE INTAKE CHAT (Q = our question, "
+                     "A = the client's answer). Every figure the client states here is "
+                     "BINDING:\n" + brief)
     return "\n".join(str(x) for x in lines)
+
+
+# The intake chat, as the client wrote it (frontend CreateReport buildClientBrief).
+CLIENT_BRIEF_KEY = "client_brief"
 
 
 def _fields_for_prompt(schema: dict):
@@ -103,13 +115,22 @@ Below is the list of INPUT cells of a professional financial-model template. Eac
 
 Produce a realistic, internally-consistent value for EVERY key, computed for the CLIENT'S business described above. Base values on the client's stated numbers where given (cost, capacity, prices, financing, tax, growth, etc.), and estimate sensible industry-appropriate figures for anything not stated. Use the "basis" note on each cell to keep values in a realistic band. Monetary values are in {currency}. Percentages MUST be decimal fractions (0.15, not 15). Years/counts are plain integers. "short free text" cells take a brief string (e.g. the unit's name or plant location).
 
-MODEL VIABILITY — THIS IS CRITICAL. The output MUST be a VIABLE, BANKABLE business, not a loss-making one. Before returning, mentally check the arithmetic the template will do:
+CLIENT-STATED FIGURES ARE BINDING — THIS OVERRIDES EVERYTHING BELOW. A bank will check the report against what the client told us, so a figure the client stated is copied, never re-estimated:
+  * Convert it to the cell's unit and copy it: a cost given as "% of sales" -> per-unit cost = that % x the selling price per unit; an annual amount -> a "/ month" cell gets it divided by 12; "20 workers x 15,000 a month" -> that headcount and that monthly rate; a price "per kg" with capacity in tonnes -> per tonne (x 1,000).
+  * Year-by-year capacity utilisation, interest rates, loan tenure and moratorium (in MONTHS), holding periods (raw material, finished goods, debtors, creditors in days), selling price, escalation, headcount, rent, repairs, admin, selling cost: exactly as stated.
+  * Constitution as stated or plainly implied ("partners", "partnership firm" -> Partnership; "proprietor" -> Proprietorship; "Pvt Ltd" -> Private Limited).
+  * Fixed assets: ONLY the assets the client listed, at their figures (contingency goes with plant & machinery). If the premises are rented, or no land/building was mentioned, land and building are 0 — never invent them. Factory rent goes in the factory-overheads cell.
+  * Term loan = the TERM LOAN the client asked for, never the term loan plus a cash-credit / working-capital limit.
+  * NEVER change a stated figure to make the model look more profitable. If the client's own figures give a modest margin, keep them: the report is judged on being true to the client.
+The viability rules below apply ONLY to the cells the client did not give a figure for.
+
+MODEL VIABILITY — THIS IS CRITICAL (for the figures the client did NOT state). The output MUST be a VIABLE, BANKABLE business, not a loss-making one. Before returning, mentally check the arithmetic the template will do:
   * ANNUAL REVENUE = volume (capacity/transactions/units) × selling price. Size the VOLUME and PRICE so revenue is large enough to cover ALL costs and leave a profit.
   * TOTAL ANNUAL COSTS = per-unit variable costs × volume  +  12 × each monthly fixed cost (wages, overheads, admin, rent, etc.)  +  depreciation  +  interest. The SUM of these MUST be COMFORTABLY LESS than revenue.
   * The business must show a POSITIVE EBITDA and a healthy EBITDA margin (typically 10–30% of revenue for the industry) from YEAR 1, and positive profit after tax by Year 1 or Year 2 at the latest.
   * It must service its debt: yearly (profit after tax + depreciation + interest) must be at least 1.5× the yearly loan repayment (DSCR ≥ 1.5).
   * Monthly fixed costs are PER MONTH — do not set them so high that 12× them exceeds a large share of revenue. A tiny business with huge salaries is not viable; scale fixed costs to the revenue.
-If your first pass would make a loss, INCREASE the volume/price or REDUCE the costs until the business is clearly profitable and bankable. Never return a model where costs exceed revenue.
+If your first pass would make a loss, adjust the figures the client did NOT state (never a stated one) until the business is clearly profitable and bankable. Never return a model where costs exceed revenue.
 
 TARGET MARKET SEGMENTS — if the field list contains "Segment N — Segment name" / "Segment N — Share of revenue" cells, split the revenue across the CLIENT'S OWN stated target market and customers (quoted above). Name each segment in the client's words, not generic ones (e.g. for a dermatology clinic: "Walk-in OPD patients", "Referral patients", "Insurance / corporate tie-ups"; for a shop: "Walk-in retail", "Bulk / institutional", "Online orders"). Use as many of the five rows as the business genuinely has and leave the rest blank. The shares MUST be decimal fractions that ADD UP TO EXACTLY 1.0 across the segments you fill, and the biggest segment should reflect where the client said most of their business comes from.
 {("MODEL CONSISTENCY REQUIREMENTS (obey exactly): " + constraints) if constraints else ""}
@@ -123,7 +144,8 @@ Rules:
 - Include every key listed above.
 - Numeric cells are plain numbers (no currency symbols, commas or text); free-text cells are short strings.
 - Never output the sample_example values; compute for the client's business.
-- Keep the model consistent AND profitable: financing = equity + loan ≈ project cost; revenue exceeds total costs every year; positive EBITDA and DSCR ≥ 1.5; a volume ramp that starts lower and rises."""
+- Every figure the client stated is copied as stated (see CLIENT-STATED FIGURES ARE BINDING).
+- Keep the model consistent AND profitable within those figures: financing = equity + loan ≈ project cost; revenue exceeds total costs every year; positive EBITDA and DSCR ≥ 1.5; a volume ramp that starts lower and rises."""
 
 
 def _as_number(v):
@@ -363,6 +385,8 @@ def _instruction_prompt(project: dict, fields, answers: dict, currency: str,
             unit = ftype
         cur = answers.get(key, "")
         lines.append(f'- "{key}" | {label} | unit: {unit} | CURRENT: {cur}')
+    # The request sits inside a triple-quoted block; a """ typed by the user would end it.
+    instructions = instructions.replace('"""', "'''")
     return f"""You are a senior Chartered Accountant editing the INPUT assumptions of a client's existing project financial model (an Excel workbook). The workbook's formulas compute every statement from these inputs; you may only change input values.
 
 CLIENT BUSINESS:
@@ -381,8 +405,70 @@ Rules:
 - Same units as the current values: percentages as decimal fractions, money as plain numbers, enum cells copied verbatim from their options.
 - If part of the request cannot be done by changing input values — new tables, layout, wording, sections, charts — do NOT invent a cell change for it; explain it in "not_applied".
 
-Return ONLY one JSON object:
-{{"changes": {{"Sheet!Cell": <new value>, ...}}, "not_applied": "<short plain-English note of anything that is not an input change, or empty>"}}"""
+Return ONLY one valid JSON object, "changes" first:
+{{"changes": {{"Sheet!Cell": <new value>, ...}}, "not_applied": "<short plain-English note of anything that is not an input change, or empty>"}}
+The note must not contain the double-quote character; when quoting the client, use single quotes."""
+
+
+# A cell value as the model writes it: a JSON string, or a bare number ("2,00,000" style
+# commas tolerated — _coerce_values cleans it).
+_VALUE_RE = r'("(?:[^"\\]|\\.)*"|-?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?)'
+
+
+def _parse_instruction_reply(raw: str, known_keys) -> tuple[dict, str]:
+    """({cell: raw value}, note) from the model's answer — tolerant of broken JSON.
+
+    The reply is meant to be one JSON object, but a request full of quoted phrases is
+    often echoed into "not_applied" with the quotes unescaped, which breaks the whole
+    object and used to lose the cell changes with it. So, in order:
+      1. parse the object as it is;
+      2. parse only the "changes" object (it holds cell keys and plain values);
+      3. pick "Sheet!Cell": value pairs for KNOWN cells out of the text.
+    Only when all three find nothing is the reply treated as unusable (raises)."""
+    if not raw or not raw.strip():
+        raise ValueError("Empty model response")
+    try:
+        data = _extract_json(raw)
+        if isinstance(data, dict) and isinstance(data.get("changes", {}), dict):
+            return data.get("changes") or {}, str(data.get("not_applied") or "").strip()
+    except (ValueError, TypeError):
+        pass
+
+    t = raw.strip()
+    note = ""
+    m = re.search(r'"not_applied"\s*:\s*"(.*)"\s*\}?\s*(?:```)?\s*$', t, re.S)
+    if m:
+        note = m.group(1).replace('\\"', '"').replace("\\n", " ").strip()
+        if '"changes"' in note:     # the note came first; this grabbed the changes too
+            note = ""
+
+    m = re.search(r'"changes"\s*:\s*\{', t)
+    if m:
+        try:
+            changes, _ = json.JSONDecoder().raw_decode(t, m.end() - 1)
+            if isinstance(changes, dict):
+                logger.warning("instruction edit: reply was not valid JSON; "
+                               "recovered the changes object (%d cell(s))", len(changes))
+                return changes, note
+        except ValueError:
+            pass
+
+    changes = {}
+    for key in known_keys:
+        hit = re.search(r'"' + re.escape(key) + r'"\s*:\s*' + _VALUE_RE, t)
+        if hit:
+            try:
+                changes[key] = json.loads(hit.group(1))
+            except ValueError:
+                changes[key] = hit.group(1)
+    if changes:
+        logger.warning("instruction edit: reply was not valid JSON; "
+                       "recovered %d cell value(s) one by one", len(changes))
+        return changes, note
+    if '"changes"' in t:            # well-formed intent, just nothing to change
+        return {}, note
+    logger.error("instruction edit: unusable reply (first 600 chars): %r", t[:600])
+    raise ValueError("No usable cell changes in the model response")
 
 
 def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: str,
@@ -403,11 +489,19 @@ def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: s
     currency = project.get("currency") or "INR"
     raw = invoke_llm(_instruction_prompt(project, fields, answers or {}, currency, instructions),
                      heavy=settings.CELLFILL_HEAVY)
-    data = _extract_json(raw) or {}
-    changes = _coerce_values(data.get("changes") or {}, fields)
+    raw_changes, note = _parse_instruction_reply(raw, [f[0] for f in fields])
+    changes = _coerce_values(raw_changes, fields)
+    # A percent cell holds a fraction (0.55). A model that answers "55" for 55% would
+    # put 5500% into the workbook; when the cell's current value is a fraction, read
+    # such an answer as a percentage.
+    types = {f[0]: f[2] for f in fields}
+    for k, v in list(changes.items()):
+        cur = (answers or {}).get(k)
+        if (types.get(k) == "percent" and isinstance(v, (int, float)) and 1.5 < abs(v) <= 100
+                and (not isinstance(cur, (int, float)) or abs(cur) <= 1.5)):
+            changes[k] = v / 100.0
     # Only real changes: a "change" to the value already there is not one.
     changes = {k: v for k, v in changes.items() if (answers or {}).get(k) != v}
-    note = str(data.get("not_applied") or "").strip()
     logger.info("instruction edit: %d input cell(s) changed for %s/%s",
                 len(changes), purpose_key, template_id)
     return changes, note

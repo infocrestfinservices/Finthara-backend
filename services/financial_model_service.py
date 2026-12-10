@@ -77,6 +77,12 @@ default section list and the default emphasis. If they ask for content that does
 any required section, ADD a new narrative section for it (see the narrative rules below).
 The one thing you must never do is bend a number to satisfy them: if what they want cannot
 be shown from the figures, say so plainly in the report instead of inventing it.
+
+APPLY THEM SILENTLY. The report is a finished document for the bank, not a reply to these
+instructions. Never mention them, and never write about an "earlier draft", a "previous
+version", a "correction", what "has been corrected/removed/fixed", "the client requirement",
+or how the report "should" be written. Write each section as if it had always been right:
+state the correct figure, never the history of a wrong one.
 """ if ask else ""
 
     # The workbook's own bankability verdict, computed from the actual recalculated DSCR.
@@ -157,16 +163,27 @@ SAMPLE REPORT BLUEPRINT — this is the reference template for this PURPOSE. Tre
         v = project.get(key)
         return _fmt_money(v, currency) or "N/A"
 
+    from services.report_text import unit_name
+    business = unit_name(project.get("title")) or "N/A"
+    # A cash-credit limit asked for alongside the term loan is working-capital finance,
+    # outside the project cost; shown inside "loan" it made the loan exceed the project
+    # cost and the narrative told the bank the figures "need reconciliation".
+    wc_facility = project.get("working_capital_facility")
+    wc_line = (f", working_capital_facility={_fmt_money(wc_facility, currency)} (cash credit /"
+               f" working-capital limit, separate from and NOT part of the project cost; the"
+               f" term loan + own contribution fund the project cost)") \
+        if wc_facility and _fmt_money(wc_facility, currency) else ""
+
     return f"""You are a senior Chartered Accountant and financial modeller. You do NOT use a fixed template — you first consider the REPORT PURPOSE below, decide the correct financial-modelling methodology and reporting standard for it, and then produce the model.
 {ask_block}{verdict_block}
 REPORT PURPOSE: {config['label']}
 INDUSTRY: {project.get('industry') or 'N/A'}  (sub: {project.get('sub_industry') or 'N/A'})
 COUNTRY / CURRENCY: {project.get('country') or 'N/A'} / {currency}
-BUSINESS: {project.get('title') or 'N/A'}
+BUSINESS: {business}
 PROMOTER: {project.get('promoter_name') or 'N/A'} — {project.get('promoter_experience') or 'N/A'}
 DESCRIPTION: {project.get('project_description') or 'N/A'}
 TARGET MARKET: {project.get('target_market') or 'N/A'}
-HEADLINE FINANCES: project_cost={_hf('project_cost')}, own_contribution={_hf('own_contribution')}, loan={_hf('loan_amount')}
+HEADLINE FINANCES: project_cost={_hf('project_cost')}, own_contribution={_hf('own_contribution')}, loan={_hf('loan_amount')} (term loan){wc_line}
 (quote these exact formatted figures verbatim wherever the narrative mentions them — do not strip the commas/symbol back out)
 
 PURPOSE-SPECIFIC ANSWERS (use these as the primary numeric inputs; infer reasonable values for anything missing and state assumptions):
@@ -257,6 +274,13 @@ Rules:{f'''
   statements means quote figures sparingly in prose — it does NOT mean treat the underlying
   data as missing. If a field genuinely reads "N/A", it is fine to note that one specific
   gap — do not generalise it into a claim that covers fields which do have values.
+- This is a finished bank document. Give each figure as ONE correct number. Never write
+  that figures "need reconciliation", "do not tie", are "under review" or similar, never
+  describe an "earlier draft" or a "correction", and never tell the reader how the report
+  "should" be written. Quote project_cost exactly as given above; a working-capital
+  facility, where given, is separate from the project cost and is not compared with it.
+- Use the business's name as given in BUSINESS above. Do not call it a "Detailed Project
+  Report for ..." or by any other document title.
 - Stay internally consistent across every section of the narrative: if one section states
   a fact (the promoter's name, their experience, a figure, a feature of how the business
   operates), no other section may imply that same fact is unknown or unavailable.
