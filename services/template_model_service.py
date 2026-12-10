@@ -478,13 +478,18 @@ def _parse_instruction_reply(raw: str, known_keys) -> tuple[dict, str]:
 
 
 def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: str,
-                                 answers: dict, instructions: str) -> tuple[dict, str]:
+                                 answers: dict, instructions: str,
+                                 keep_unchanged: bool = False) -> tuple[dict, str]:
     """The Excel side of a regeneration instruction: ONE call on the cell-fill model that
     maps the user's words onto the template's input cells.
 
     Returns ({"Sheet!Cell": new_value} for only the cells that actually change,
     note about anything that is not an input change). The caller merges the changes
     over the stored answers, so every other figure stays identical.
+
+    keep_unchanged=True also returns the cells the model restated at their current value
+    ("my loan is Rs 40 L" when it already is): the client named that figure, so the
+    caller holds it against the guards even though it is not a change.
     """
     instructions = (instructions or "").strip()
     schema = load_schema(purpose_key, template_id)
@@ -507,7 +512,8 @@ def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: s
                 and (not isinstance(cur, (int, float)) or abs(cur) <= 1.5)):
             changes[k] = v / 100.0
     # Only real changes: a "change" to the value already there is not one.
-    changes = {k: v for k, v in changes.items() if (answers or {}).get(k) != v}
+    if not keep_unchanged:
+        changes = {k: v for k, v in changes.items() if (answers or {}).get(k) != v}
     logger.info("instruction edit: %d input cell(s) changed for %s/%s",
                 len(changes), purpose_key, template_id)
     return changes, note

@@ -150,6 +150,34 @@ class ApplyInstructionTests(unittest.TestCase):
         self.assertNotIn(A + "C23", audit["changed_cells"])
 
 
+    def test_restated_figure_is_pinned_but_not_listed_as_a_change(self):
+        # Version 3: "my loan is Rs 40 L" when C8 already was 40 L. It was dropped as "no
+        # change", left unpinned, and the financing guard then cut it to Rs 34.75 L.
+        start = {**UtilisationTests.SUGAR, A + "C8": 4000000}
+        with mock.patch.object(g, "_project_dict", return_value={}):
+            out, audit = self.run_apply(start, {A + "C8": 4000000})
+        self.assertEqual(out[g._PINNED_KEY][A + "C8"], 4000000)
+        self.assertNotIn(A + "C8", audit["changed_cells"])
+
+    def test_pinned_utilisation_is_checked_on_a_later_run(self):
+        # Year 5 pinned at 90% by an earlier instruction; this run says nothing about it.
+        start = {**UtilisationTests.SUGAR, A + "G18": 0.9}
+        start[g._PINNED_KEY] = {A + "G18": 0.9}
+        with mock.patch.object(g, "_project_dict", return_value={}):
+            out, _ = self.run_apply(start, {A + "C25": 68})
+        self.assertEqual(out[A + "F18"], 0.9)
+        self.assertEqual(out[g._PINNED_KEY][A + "F18"], 0.9)
+
+    def test_restated_figure_survives_the_financing_guard(self):
+        # Loan 40 L + equity 20 L against a project record of 54.75 L: the guard would
+        # cut the term loan to 34.75 L; the client's stated 40 L is held.
+        a = verma_answers(**{A + "C8": 4000000, A + "C9": 2000000})
+        a[g._PINNED_KEY] = {A + "C8": 4000000}
+        out = g._reconcile_all(a, project(loan_amount=4000000.0, own_contribution=2000000.0,
+                                          project_cost=5475000.0), TEMPLATE)
+        self.assertEqual(out[A + "C8"], 4000000)
+
+
 class WordAskTests(unittest.TestCase):
 
     def test_detects_a_word_request(self):
