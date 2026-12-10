@@ -167,6 +167,22 @@ def _(folder, path, wb):
     return f"dangling references to {sorted(bad)}" if bad else None
 
 
+@check("CC limit input caps the working-capital borrowing (migrate_cc_limit)")
+def _(folder, path, wb):
+    a, v = wb["Assumptions"], wb["Form_V_MPBF"]
+    if "cash credit" not in str(a["B56"].value or "").lower():
+        return "no 'Cash credit (CC/OD) limit sought' label at Assumptions!B56"
+    if a["C56"].value not in (None, ""):
+        return f"Assumptions!C56 must ship blank (no limit), found {a['C56'].value!r}"
+    for col in "CDEFG":
+        f = str(v[f"{col}11"].value or "").replace(" ", "")
+        want = (f"=IF(Assumptions!$C$56>0,MIN(Assumptions!$C$56,MAX(0,{col}10-{col}13)),"
+                f"MAX(0,{col}10-{col}13))")
+        if f != want:
+            return f"Form_V_MPBF!{col}11 is {f!r}"
+    return None
+
+
 @check("every chart series resolves")
 def _(folder, path, wb):
     names = set(wb.sheetnames)

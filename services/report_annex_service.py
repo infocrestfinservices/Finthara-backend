@@ -116,7 +116,8 @@ def _conclusion_text(project, kpis: dict) -> str:
     """A professional, data-grounded conclusion paragraph built from the model's own
     figures. kpis: optional {'revenue_y1','revenue_y5','pat_y5','avg_dscr','min_dscr',
     'scale_flag',...} — see _real_kpis_from_recalc, the normal source for these."""
-    name = getattr(project, "title", None) or "The project"
+    from services.report_text import unit_name
+    name = unit_name(getattr(project, "title", None)) or "The project"
     industry = getattr(project, "industry", None) or "the sector"
     parts = []
     parts.append(
@@ -206,11 +207,26 @@ def _conclusion_text(project, kpis: dict) -> str:
     # confident "financially viable" (5-report audit follow-up: the Excel Conclusion
     # sheet's own BANKABILITY VERDICT went dynamic in bug 4, but this paragraph — which
     # both the sheet and the Word report show — never became conditional on it).
+    # A top line that shrinks over the projection is a question a banker asks before any
+    # coverage ratio: the closing line does not call such a proposal viable, whatever the
+    # DSCR. (The tier itself is untouched — it mirrors the workbook's Conclusion!D25.)
+    declining = False
+    try:
+        declining = bool(rev1 and rev5) and float(rev5) < float(rev1) * 0.98
+    except (TypeError, ValueError):
+        pass
     if scale_flag:
         parts.append(
             "On this basis the proposal cannot yet be confirmed as viable: the figures "
             "above should be checked against the promoter's actual capacity, pricing and "
             "cost inputs before this report is relied upon for a sanction decision."
+        )
+    elif declining:
+        parts.append(
+            "Because revenue declines over the projection, the proposal cannot be confirmed "
+            "as viable on these figures alone: the capacity, pricing and demand assumptions "
+            "behind the decline should be verified before this report is relied upon for a "
+            "sanction decision."
         )
     elif tier and tier[0] in ("STRONG", "BANKABLE"):
         parts.append(

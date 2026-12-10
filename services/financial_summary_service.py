@@ -185,9 +185,36 @@ def extract_wc_seed(recalc_bytes: bytes) -> dict:
     }
 
 
+# The template's guidance to the person filling it, not part of the assumption itself:
+# "Installed Capacity (state your own unit -- tonnes/kg/pieces/sq.ft p.a. -- ...)".
+_FILL_GUIDANCE = re.compile(r"\s*\((?:[^()]*\b(?:state|enter|e\.g\.|in\s+months|matching)\b[^()]*)\)", re.I)
+# Optional monthly phasing (twelve weights): a workbook detail, not a lending assumption.
+# The template's list of choices: "Constitution (Proprietor / Partnership / Pvt Ltd)".
+_CHOICE_LIST = re.compile(r"\s*\([^()]*/[^()]*/[^()]*\)")
+_PHASING = re.compile(r"phasing|relative\s+weight|\bweights?\b", re.I)
+
+
+# Units printed beside a figure in column H that belong in the report too.
+_SIDE_UNITS = {"days", "months", "years", "yrs"}
+
+
+def _fmt_assumption(val, fmt: str) -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "%" in (fmt or ""):
+            return f"{val * 100:.2f}".rstrip("0").rstrip(".") + "%"
+        if abs(val) >= 1000:
+            return f"{val:,.0f}"
+        return f"{val:,.2f}".rstrip("0").rstrip(".")
+    return str(val)
+
+
 def extract_key_assumptions(recalc_bytes: bytes) -> list:
     """The input assumptions the whole model is built on, as (label, value) pairs —
-    a CA reads these first to judge whether the projections are reasonable."""
+    a CA reads these first to judge whether the projections are reasonable.
+
+    A row whose figures run ACROSS the sheet under a header row ("Yr 1 ... Yr 5" for
+    utilisation, "Segment name | Share of revenue" for the market) is shown whole —
+    reading column C alone printed Year 1 only and dropped every segment's share."""
     try:
         wb = load_workbook(BytesIO(recalc_bytes), data_only=True)
     except Exception:
@@ -195,28 +222,74 @@ def extract_key_assumptions(recalc_bytes: bytes) -> list:
     if "Assumptions" not in wb.sheetnames:
         return []
     ws = wb["Assumptions"]
+    unit = ws["H16"].value if isinstance(ws["H16"].value, str) else ""
+    unit = "" if unit.strip().lower().startswith("units") else unit.strip()
+    unit_word = unit[:-5].strip() if unit.lower().endswith(" p.a.") else unit
+
+    def across(row):
+        vals = []
+        for col in range(3, 8):                    # C..G: five years / name + share
+            v = ws.cell(row=row, column=col).value
+            if v is None or (isinstance(v, str) and not v.strip()):
+                break
+            vals.append((v, ws.cell(row=row, column=col).number_format or ""))
+        return vals
+
     out = []
+    header = None            # the column headers of the block being read, if any
     for row in range(1, min(ws.max_row, 70) + 1):
         label = ws.cell(row=row, column=2).value
         if not isinstance(label, str) or len(label.strip()) < 2 or label.startswith("="):
             continue
-        label = label.strip()
-        val = ws.cell(row=row, column=3).value
-        if val is None or (isinstance(val, str) and not val.strip()):
+        label = _CHOICE_LIST.sub("", _FILL_GUIDANCE.sub("", label.strip())).strip()
+        if _PHASING.search(label):
+            continue
+        vals = across(row)
+        if not vals:
+            header = None
             # section headers (A. FINANCING, B. CAPACITY …) keep the structure readable
             if label[:2].rstrip(".").isalpha() and label.isupper() or label.endswith(":"):
                 out.append((label, None))
             continue
-        fmt = (ws.cell(row=row, column=3).number_format or "")
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            if "%" in fmt:
-                shown = f"{val * 100:.2f}%"
-            elif abs(val) >= 1000:
-                shown = f"{val:,.0f}"
-            else:
-                shown = f"{val:,.2f}".rstrip("0").rstrip(".")
-        else:
-            shown = str(val)
+        if len(vals) > 1 and all(isinstance(v, str) for v, _ in vals):
+            # a column-header row ("Yr 1 | Yr 2 | ..." / "Segment name | Share ...")
+            header = [str(v).strip() for v, _ in vals]
+            if label.isupper() or label[:2].rstrip(".").isalpha() and label[:3].strip().endswith("."):
+                out.append((label, None))
+            continue
+        label = label.lstrip("→ ").strip()
+        if header and len(vals) > 1 and all(isinstance(v, (int, float)) for v, _ in vals) \
+                and re.match(r"(?i)yr|year", header[0]):
+            # utilisation across five years: one readable line
+            name = "Capacity utilisation" if re.search(r"(?i)enter\s+%|utili", label) else label
+            shown = ", ".join(f"{h}: {_fmt_assumption(v, f)}"
+                              for h, (v, f) in zip(header, vals))
+            out.append((name, shown))
+            continue
+        if isinstance(vals[0][0], str) and len(vals) > 1:
+            # a named row: "Segment 1 | Wholesalers | 60%"
+            rest = " × ".join(_fmt_assumption(v, f) for v, f in vals[1:])
+            out.append((label, f"{vals[0][0]} — {rest}"))
+            continue
+        if header and len(vals) > 1 and all(isinstance(v, (int, float)) and not v
+                                            for v, _ in vals):
+            out.append((label, "Nil"))
+            continue
+        if header and len(vals) > 1:
+            # figures under named columns: "Volume / units (Yr 1): 15,000; ₹ / unit: 10"
+            out.append((label, "; ".join(f"{h}: {_fmt_assumption(v, f)}"
+                                         for h, (v, f) in zip(header, vals))))
+            continue
+        val, fmt = vals[0]
+        shown = _fmt_assumption(val, fmt)
+        side = ws.cell(row=row, column=8).value
+        side = side.strip() if isinstance(side, str) else ""
+        if unit_word and re.match(r"(?i)installed\s+capacity", label):
+            shown = f"{shown} {unit}"
+        elif side.lower() in _SIDE_UNITS and isinstance(val, (int, float)):
+            shown = f"{shown} {side}"
+        if unit_word:
+            label = re.sub(r"(?i)\bper\s+unit\b", f"per {unit_word}", label)
         out.append((label, shown))
     # drop a trailing header with nothing under it
     while out and out[-1][1] is None:
@@ -287,47 +360,59 @@ def extract_statement_tables(recalc_bytes: bytes) -> list:
     return tables
 
 
+_SEGMENT_BLOCK = re.compile(r"revenue\s+by\s+target\s+market\s+segment", re.I)
+_YEAR_TOTAL = re.compile(r"^\s*yr\s*(\d)\s*total\s*$", re.I)
+
+
 def extract_market_segments(recalc_bytes: bytes) -> list:
     """The target-market revenue split read out of the recalculated workbook, so the
     Word report shows the same segments and the same rupees the workbook does.
 
-    Two layouts, because the two template families are shaped differently:
+    Every CMA workbook (the Bank Loan "Sales" sheet and the industry templates'
+    "Revenue Build-Up") carries a block headed "REVENUE BY TARGET MARKET SEGMENT", one
+    row per segment until its "Total" row, with each year's total in a column headed
+    "Yr N Total". Both are FOUND by their labels, not assumed at fixed rows: the Bank
+    Loan sheet once gained its ancillary-income rows above the block and the fixed
+    offsets went on reading "By-product — units" as a market segment.
 
-    * Manufacturing (the frozen Bank Loan workbook) keeps its year-STACKED "Sales"
-      sheet — one 12-row block per year, the five segment rows six rows in, the year
-      total in column N.
-    * The industry templates now carry everything on a single "Revenue Build-Up" sheet
-      whose years run ACROSS: the segment rows are fixed at 29-33 and each year's total
-      is 13 columns further right (N, AA, AN, BA, BN).
-
-    The shares live on Assumptions D58:D62 in both.
+    The shares live on Assumptions D58:D62, in segment order.
     """
     try:
         wb = load_workbook(BytesIO(recalc_bytes), data_only=True)
     except Exception:
         return []
     a = wb["Assumptions"] if "Assumptions" in wb.sheetnames else None
-
-    if "Revenue Build-Up" in wb.sheetnames:
-        s = wb["Revenue Build-Up"]
-        SEG_ROW0, STRIDE, TOTAL_COL = 29, 13, 14
-        rows = [(SEG_ROW0 + i, TOTAL_COL, TOTAL_COL + 4 * STRIDE) for i in range(5)]
-    elif "Sales" in wb.sheetnames:
-        s = wb["Sales"]
-        SALES_BLOCK, SEG_OFFSET, TOTAL_COL = 12, 6, 14
-        y1, y5 = 4 + SEG_OFFSET, 4 + 4 * SALES_BLOCK + SEG_OFFSET
-        rows = [(y1 + i, TOTAL_COL, TOTAL_COL) for i in range(5)]
-    else:
+    sheet = next((n for n in ("Revenue Build-Up", "Sales") if n in wb.sheetnames), None)
+    if not sheet:
         return []
+    s = wb[sheet]
+
+    head = next((r for r in range(1, min(s.max_row, 120) + 1)
+                 if isinstance(s.cell(row=r, column=1).value, str)
+                 and _SEGMENT_BLOCK.search(s.cell(row=r, column=1).value)), None)
+    if head is None:
+        return []
+    totals = {}
+    for r in range(1, head):
+        for c in range(2, s.max_column + 1):
+            v = s.cell(row=r, column=c).value
+            m = _YEAR_TOTAL.match(v) if isinstance(v, str) else None
+            if m:
+                totals.setdefault(int(m.group(1)), c)
+        if 1 in totals and 5 in totals:
+            break
+    c1, c5 = totals.get(1), totals.get(5)
 
     out = []
-    for i, (row, c1, c5) in enumerate(rows):
+    for i in range(5):                       # at most five segments (Assumptions 58:62)
+        row = head + 1 + i
         name = s.cell(row=row, column=1).value
+        if isinstance(name, str) and name.strip().lower().startswith("total"):
+            break
         if not isinstance(name, str) or not name.strip():
             continue
-        r5 = row if "Revenue Build-Up" in wb.sheetnames else row + 4 * 12
-        v1 = _num(s.cell(row=row, column=c1).value)
-        v5 = _num(s.cell(row=r5, column=c5).value)
+        v1 = _num(s.cell(row=row, column=c1).value) if c1 else None
+        v5 = _num(s.cell(row=row, column=c5).value) if c5 else None
         share = _num(a.cell(row=58 + i, column=4).value) if a else None
         if v1 is None and v5 is None and share is None:
             continue

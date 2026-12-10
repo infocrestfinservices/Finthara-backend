@@ -349,14 +349,44 @@ def _headline_finance(project: Project, answers: dict) -> tuple[float, float, fl
     contribution = _num(getattr(project, "own_contribution", None)) \
         or _num(a.get("Assumptions!C9")) or _num(a.get("own_contribution"))
     cost = _num(getattr(project, "project_cost", None)) or _num(a.get("project_cost"))
+    loan, _wc = _split_working_capital(cost, contribution, loan)
     if cost is None and (loan or contribution):
         cost = (loan or 0) + (contribution or 0)
     return cost or 0, contribution or 0, loan or 0
 
 
+def _split_working_capital(cost, contribution, loan):
+    """(term loan, working-capital facility). A client asking for a term loan AND a cash
+    credit gives the two together as "the loan" (Verma Masala: ₹66 L + ₹90 L = ₹1.56 Cr
+    against a ₹1.09 Cr project). The project cost is funded by the term loan and the
+    promoter: whatever the loan exceeds that by is working-capital finance, outside the
+    project cost. The same rule financing_reconciler.reconcile_financing applies to the
+    workbook's term-loan cell, so the narrative and the workbook state one loan."""
+    from services.financing_reconciler import split_working_capital
+    return split_working_capital(cost, contribution, loan)
+
+
+def _working_capital_facility(project, answers: dict) -> float:
+    a = answers or {}
+
+    def _n(v):
+        try:
+            return float(v) or None
+        except (TypeError, ValueError):
+            return None
+
+    loan = _n(getattr(project, "loan_amount", None)) or _n(a.get("loan_amount"))
+    contribution = _n(getattr(project, "own_contribution", None)) or _n(a.get("own_contribution"))
+    cost = _n(getattr(project, "project_cost", None)) or _n(a.get("project_cost"))
+    return _split_working_capital(cost, contribution, loan)[1]
+
+
 def _project_dict(project: Project, answers: dict) -> dict:
     d = {f: getattr(project, f, None) for f in _PROJECT_FIELDS}
     d["project_cost"], d["own_contribution"], d["loan_amount"] = _headline_finance(project, answers)
+    wc = _working_capital_facility(project, answers)
+    if wc:
+        d["working_capital_facility"] = wc
     # purpose_answers is json.dumps'd into BOTH the narrative and the input-fill prompts as
     # the model's "numeric inputs" block. Internal bookkeeping keys — above all the ~35 KB
     # cached _agent_context — are NOT model inputs. Dumping them ballooned the narrative
@@ -499,7 +529,9 @@ def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
                                                reconcile_streams, reconcile_operating_costs,
                                                reconcile_drivers, reconcile_existing_loan,
                                                relabel_streams, reconcile_headcount,
-                                               reconcile_gestation, reconcile_covers_drivers)
+                                               reconcile_gestation, reconcile_covers_drivers,
+                                               reconcile_cost_of_project, reconcile_tax,
+                                               reconcile_capacity_unit)
     # First: without numeric year/month drivers every projected cell evaluates to
     # #VALUE!, and nothing downstream can be judged.
     answers = reconcile_drivers(answers, project)
@@ -538,6 +570,19 @@ def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
         logger.warning("reconcile: volume still moving after %d passes (now %s) — the "
                        "guards are fighting each other on this project", _SCALE_PASSES,
                        answers.get("Assumptions!C16"))
+    # After the volume has settled, because the margin money depends on it: size the fixed
+    # assets so fixed assets + pre-operative + margin money = term loan + promoter capital.
+    # Manufacturing workbook only — its cost-of-project block is the one this solves.
+    if template is None or _is_capacity_layout(template):
+        answers = reconcile_cost_of_project(answers, project)
+        # Label text only (H16/H23): the client's own unit beside the capacity and price.
+        answers = reconcile_capacity_unit(answers, project)
+    # After the assets and volume are final (depreciation and profit depend on them):
+    # constitution from the client's words, tax rate from the law. Every CMA workbook has
+    # C6/C14; only the manufacturing one can estimate the profit a proprietor's slab
+    # rate needs.
+    answers = reconcile_tax(answers, project,
+                            estimate_profit=template is None or _is_capacity_layout(template))
     # After the volume has settled: a restaurant's covers cell is a formula over tables,
     # seats, turns, occupancy and days, which must multiply out to the settled figure.
     answers = reconcile_covers_drivers(answers, project, template)
