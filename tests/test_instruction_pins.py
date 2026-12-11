@@ -123,7 +123,7 @@ class ApplyInstructionTests(unittest.TestCase):
                               purpose_answers=typed or {})
         audit = {"notes": [], "changed_cells": {}, "ai_calls": []}
         with mock.patch("services.template_model_service.apply_instructions_to_inputs",
-                        return_value=(changes, "")):
+                        return_value=(changes, "", [])):
             out = g._apply_excel_instruction(SimpleNamespace(id=1, title="T"), answers, req,
                                              "bank_loan", TEMPLATE, audit,
                                              lambda n: None, lambda p, s: None)

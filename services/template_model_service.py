@@ -408,12 +408,16 @@ Rules:
 - A limit or rule ("must not exceed", "must not fall", "at most", "every year") applies to EVERY cell and year it covers: check all five years, not only the one named.
 - "Zero", "nil", "do not add" or "no" for an income or cost line means ALL of its cells: for a volume x price row, set the volume AND the price to 0.
 - An annual or total amount goes into the cell's own unit: a per-unit cell = amount / that year's volume (capacity x utilisation), a per-month cell = amount / 12.
-- A name, constitution or line of activity the client gives goes into its text cell as written.
+- A name, constitution or line of activity the client gives goes into its text cell as written; so do a promoter name, bank or city.
+- A machinery or furniture cost the client has no quotation for: set that cost's status cell to 'To be confirmed' — never invent a cost.
 - A target result (total sales, EBITDA, profit) is reached by changing the inputs that produce it — including the lines the client said to remove. If it still cannot be reached, say so in "not_applied".
 
-Return ONLY one valid JSON object, "changes" first:
-{{"changes": {{"Sheet!Cell": <new value>, ...}}, "not_applied": "<short plain-English note of anything that is not an input change, or empty>"}}
-The note must not contain the double-quote character; when quoting the client, use single quotes."""
+Return ONLY one valid JSON object, "changes" first, "not_applied" last:
+{{"changes": {{"Sheet!Cell": <new value>, ...}},
+ "points": [{{"point": "<the client's point in a few words>", "status": "done" | "partly" | "not done", "cells": ["Sheet!Cell", ...], "reason": "<why it is partly or not done, else empty>"}}, ...],
+ "not_applied": "<short plain-English note of anything that is not an input change, or empty>"}}
+"points" lists EVERY point of the request, in the client's order — one entry per point, none skipped. "done" only when the cells listed in "cells" are in "changes" and carry the point out; a point no input cell can carry is "not done" with the reason.
+No text value may contain the double-quote character; when quoting the client, use single quotes."""
 
 
 # A cell value as the model writes it: a JSON string, or a bare number ("2,00,000" style
@@ -477,15 +481,57 @@ def _parse_instruction_reply(raw: str, known_keys) -> tuple[dict, str]:
     raise ValueError("No usable cell changes in the model response")
 
 
+_POINT_STATUS = {"done": "done", "partly": "partly", "partial": "partly",
+                 "not done": "not done", "not_done": "not done", "no": "not done"}
+
+
+def _parse_points(raw: str, known_keys) -> list:
+    """The model's point-by-point account: [{"point", "status", "cells", "reason"}].
+    Tolerant like _parse_instruction_reply: the whole object, else the "points" array
+    alone. Anything malformed is dropped (an empty list just means no checklist)."""
+    data = None
+    try:
+        obj = _extract_json(raw or "")
+        if isinstance(obj, dict):
+            data = obj.get("points")
+    except (ValueError, TypeError):
+        pass
+    if data is None:
+        m = re.search(r'"points"\s*:\s*\[', raw or "")
+        if m:
+            try:
+                data, _ = json.JSONDecoder().raw_decode(raw, m.end() - 1)
+            except ValueError:
+                data = None
+    if not isinstance(data, list):
+        return []
+    known = set(known_keys)
+    out = []
+    for p in data[:30]:
+        if not isinstance(p, dict) or not str(p.get("point") or "").strip():
+            continue
+        cells = [c for c in (p.get("cells") or []) if isinstance(c, str) and c in known]
+        out.append({
+            "point": str(p["point"]).strip()[:300],
+            "status": _POINT_STATUS.get(str(p.get("status") or "").strip().lower(), "not done"),
+            "cells": cells[:20],
+            "reason": str(p.get("reason") or "").strip()[:300],
+        })
+    return out
+
+
 def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: str,
                                  answers: dict, instructions: str,
-                                 keep_unchanged: bool = False) -> tuple[dict, str]:
+                                 keep_unchanged: bool = False, with_points: bool = False):
     """The Excel side of a regeneration instruction: ONE call on the cell-fill model that
     maps the user's words onto the template's input cells.
 
     Returns ({"Sheet!Cell": new_value} for only the cells that actually change,
     note about anything that is not an input change). The caller merges the changes
     over the stored answers, so every other figure stays identical.
+
+    with_points=True returns (changes, note, points): the model's account of every point
+    of the request (see _parse_points), for the version panel.
 
     keep_unchanged=True also returns the cells the model restated at their current value
     ("my loan is Rs 40 L" when it already is): the client named that figure, so the
@@ -494,7 +540,7 @@ def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: s
     instructions = (instructions or "").strip()
     schema = load_schema(purpose_key, template_id)
     if not instructions or not schema:
-        return {}, ""
+        return ({}, "", []) if with_points else ({}, "")
     from config import settings
     fields = _fields_for_prompt(schema)
     currency = project.get("currency") or "INR"
@@ -516,4 +562,6 @@ def apply_instructions_to_inputs(project: dict, purpose_key: str, template_id: s
         changes = {k: v for k, v in changes.items() if (answers or {}).get(k) != v}
     logger.info("instruction edit: %d input cell(s) changed for %s/%s",
                 len(changes), purpose_key, template_id)
+    if with_points:
+        return changes, note, _parse_points(raw, [f[0] for f in fields])
     return changes, note

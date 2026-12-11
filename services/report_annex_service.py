@@ -80,6 +80,9 @@ def _fmt_inr(v) -> str:
     return f"₹{v:,.0f}"
 
 
+SUBJECT = "SUBJECT TO CONFIRMATION OF INPUTS"
+
+
 def verdict_tier(kpis: dict) -> tuple[str, str] | None:
     """The same tier + one-line reason the workbook's own Conclusion!D25 formula
     computes, from the same kpis dict (see _real_kpis_from_recalc) -- the ONE place
@@ -102,6 +105,12 @@ def verdict_tier(kpis: dict) -> tuple[str, str] | None:
         m = float(kpis.get("min_dscr")) if kpis.get("min_dscr") is not None else d
     except (TypeError, ValueError):
         return None
+    # Same rule as Conclusion!D25 (migrate_promoter_tbc): a cost still to be confirmed
+    # holds back every verdict. "tbc" is read only from the CMA workbooks' Assumptions
+    # sheet, so the Feasibility Study (its own kpis) keeps its own formula's tiers.
+    if kpis.get("tbc"):
+        return (SUBJECT, "a cost is still to be confirmed (quotation awaited), so the "
+                         "figures are not final")
     if d >= 1.5 and m >= 1.25:
         return ("STRONG", f"average DSCR {d:.2f} and minimum-year DSCR {m:.2f} both clear "
                           f"the bank's comfort threshold")
@@ -117,13 +126,22 @@ def _conclusion_text(project, kpis: dict) -> str:
     figures. kpis: optional {'revenue_y1','revenue_y5','pat_y5','avg_dscr','min_dscr',
     'scale_flag',...} — see _real_kpis_from_recalc, the normal source for these."""
     from services.report_text import unit_name
-    name = unit_name(getattr(project, "title", None)) or "The project"
+    # The workbook's own unit name (Assumptions!C5) when there is one: a name the client
+    # changed in an instruction ("Captcha") must not come back as the project title here.
+    name = kpis.get("unit_name") or unit_name(getattr(project, "title", None)) or "The project"
     industry = getattr(project, "industry", None) or "the sector"
     parts = []
     parts.append(
         f"{name} has been appraised as a {industry} venture over a five-year projection "
         f"horizon on the basis of the assumptions and financial statements in this workbook."
     )
+    who = [t for t in (
+        f"promoted by {kpis['promoter']}" if kpis.get("promoter") else "",
+        f"located in {kpis['city']}" if kpis.get("city") else "",
+        f"proposed to {kpis['bank']}" if kpis.get("bank") else "") if t]
+    if who:
+        parts.append("The unit is " + (", ".join(who[:-1]) + " and " + who[-1]
+                                       if len(who) > 1 else who[0]) + ".")
 
     rev1, rev5 = kpis.get("revenue_y1"), kpis.get("revenue_y5")
     if rev1 and rev5:
@@ -168,7 +186,10 @@ def _conclusion_text(project, kpis: dict) -> str:
         try:
             d = float(avg_dscr)
             m = float(min_dscr) if min_dscr is not None else d
-            if tier[0] == "STRONG":
+            if tier[0] == SUBJECT:
+                verdict = (f"not yet confirmed as serviceable — {tier[1]} (average DSCR {d:.2f}, weakest "
+                           f"year {m:.2f})")
+            elif tier[0] == "STRONG":
                 verdict = (f"comfortably serviceable — the average DSCR ({d:.2f}) is well "
                            f"above the 1.20 benchmark and the weakest year ({m:.2f}) still "
                            f"clears 1.25")
@@ -228,6 +249,11 @@ def _conclusion_text(project, kpis: dict) -> str:
             "behind the decline should be verified before this report is relied upon for a "
             "sanction decision."
         )
+    elif tier and tier[0] == SUBJECT:
+        parts.append(
+            "The proposal is therefore subject to confirmation of inputs: the verdict should "
+            "be read only after the figures marked above are confirmed by the promoter."
+        )
     elif tier and tier[0] in ("STRONG", "BANKABLE"):
         parts.append(
             "On the strength of the projected financials, ratios and coverage set out above, "
@@ -249,6 +275,19 @@ def _conclusion_text(project, kpis: dict) -> str:
             "for the specific conclusion those figures support."
         )
     return "  ".join(parts)
+
+
+def _identity_from_sheet(ws) -> dict:
+    """Unit name, promoter, bank, city and the "to be confirmed" flag, as the workbook
+    holds them (Assumptions C5, C90-C92, C95-C96; migrate_promoter_tbc). Blank -> absent."""
+    out = {}
+    for key, cell in (("unit_name", "C5"), ("promoter", "C90"), ("bank", "C91"),
+                      ("city", "C92")):
+        v = ws[cell].value
+        if isinstance(v, str) and v.strip():
+            out[key] = v.strip()
+    out["tbc"] = any("confirm" in str(ws[c].value or "").lower() for c in ("C95", "C96"))
+    return out
 
 
 def _real_kpis_from_recalc(recalc_bytes: bytes) -> dict:
@@ -300,8 +339,11 @@ def _real_kpis_from_recalc(recalc_bytes: bytes) -> dict:
             or (ratio is not None and (ratio < 0.3 or ratio > 8))
             or (avg_dscr > 10)
         )
-        return {"revenue_y1": rev1, "revenue_y5": rev5, "pat_y5": pat5,
-                "avg_dscr": avg_dscr, "min_dscr": min_dscr, "scale_flag": scale_flag}
+        out = {"revenue_y1": rev1, "revenue_y5": rev5, "pat_y5": pat5,
+               "avg_dscr": avg_dscr, "min_dscr": min_dscr, "scale_flag": scale_flag}
+        if "Assumptions" in wb.sheetnames:
+            out.update(_identity_from_sheet(wb["Assumptions"]))
+        return out
     except Exception:
         logger.warning("annex: could not read real KPIs from the recalculated workbook",
                        exc_info=True)

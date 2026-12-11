@@ -91,6 +91,31 @@ def split_working_capital(cost, equity, loan) -> tuple:
     return loan, 0.0
 
 
+# A cost the client has no quotation for yet: its status cell (migrate_promoter_tbc) says
+# "To be confirmed". The cost is left out (0) and NO asset is resized to make the project
+# tie — the check line shows the gap instead.
+_TBC_STATUS = {"Assumptions!C95": "Assumptions!C45", "Assumptions!C96": "Assumptions!C47"}
+
+
+def tbc_costs(answers) -> list:
+    """The asset cells marked to be confirmed (empty list when none)."""
+    if not isinstance(answers, dict):
+        return []
+    return [cost for status, cost in _TBC_STATUS.items()
+            if "confirm" in str(answers.get(status) or "").lower()]
+
+
+def tbc_pins(answers) -> dict:
+    """Cells the guard chain must hold while a cost is to be confirmed: that cost at 0 and
+    every other asset at the figure it has now (so nothing is scaled to fill the gap)."""
+    tbc = tbc_costs(answers)
+    if not tbc:
+        return {}
+    pins = {c: (_num(answers.get(c)) or 0.0) for c, _, _ in _ASSET_CELLS}
+    pins.update({c: 0 for c in tbc})
+    return pins
+
+
 def reconcile_financing(answers: dict, project) -> dict:
     """Return `answers` with the financing and cost-of-project cells made consistent
     with the client's stated figures. Mutates nothing the caller owns."""

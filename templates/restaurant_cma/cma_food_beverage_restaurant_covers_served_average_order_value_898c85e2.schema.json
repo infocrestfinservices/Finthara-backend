@@ -621,6 +621,54 @@
           "default": null,
           "label": "Pre-operative & preliminary expenses",
           "hint": "One-time costs incurred before the business opens: registration, licences, architect/consultant fees, interest during construction, trial-run costs, etc. Rupees, not a percentage. This feeds the Cost of Project total (Assumptions!C81), which must tie to the term loan + promoter capital below it -- if the client gave no figure, estimate a realistic one for a project of this size and industry rather than leaving it at 0, since 0 here silently understates the true project cost against the funding being sought."
+        },
+        {
+          "cell": "C90",
+          "type": "text",
+          "default": null,
+          "backfill": false,
+          "label": "Promoter name(s)",
+          "hint": "Exactly as the client gave it. Leave blank if the client did not name the promoter."
+        },
+        {
+          "cell": "C91",
+          "type": "text",
+          "default": null,
+          "backfill": false,
+          "label": "Bank / branch applied to",
+          "hint": "Exactly as the client gave it (e.g. Punjab National Bank, Indore). Leave blank if not stated."
+        },
+        {
+          "cell": "C92",
+          "type": "text",
+          "default": null,
+          "backfill": false,
+          "label": "City / location of the unit",
+          "hint": "The city the client gave. Leave blank if not stated."
+        },
+        {
+          "cell": "C95",
+          "type": "enum",
+          "default": null,
+          "backfill": false,
+          "options": [
+            "Quoted",
+            "To be confirmed"
+          ],
+          "label": "Plant & Machinery cost — status",
+          "hint": "'To be confirmed' ONLY when the client says the machinery quotation is awaited or the cost is not known yet; the cost is then left out and the check line shows the gap. Otherwise leave blank."
+        },
+        {
+          "cell": "C96",
+          "type": "enum",
+          "default": null,
+          "backfill": false,
+          "options": [
+            "Quoted",
+            "To be confirmed"
+          ],
+          "label": "Furniture / other cost — status",
+          "hint": "'To be confirmed' ONLY when the client says the furniture / other-asset quotation is awaited; otherwise leave blank."
         }
       ]
     }
