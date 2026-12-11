@@ -183,6 +183,23 @@ def _(folder, path, wb):
     return None
 
 
+@check("promoter / bank / city, to-be-confirmed costs and the verdict rule (migrate_promoter_tbc)")
+def _(folder, path, wb):
+    a, cv, cn = wb["Assumptions"], wb["Cover"], wb["Conclusion"]
+    if "PROMOTER, BANK" not in str(a["B89"].value or ""):
+        return "no 'L. PROMOTER, BANK & LOCATION' header at Assumptions!B89"
+    for c in ("C90", "C91", "C92", "C95", "C96"):
+        if a[c].value not in (None, ""):
+            return f"Assumptions!{c} must ship blank, found {a[c].value!r}"
+    if "C90" not in str(cv["C11"].value or "") or "C90" not in str(cn["C12"].value or ""):
+        return "Cover!C11 / Conclusion!C12 do not show the promoter line"
+    if "confirm" not in str(a["B87"].value or ""):
+        return "Assumptions!B87 does not flag a cost to be confirmed"
+    if "SUBJECT TO CONFIRMATION" not in str(cn["D25"].value or ""):
+        return "Conclusion!D25 has no 'subject to confirmation' tier"
+    return None
+
+
 @check("every chart series resolves")
 def _(folder, path, wb):
     names = set(wb.sheetnames)

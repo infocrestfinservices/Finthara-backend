@@ -572,7 +572,11 @@ def _reconcile_all(answers: dict, project: Project, template=None) -> dict:
                                                relabel_streams, reconcile_headcount,
                                                reconcile_gestation, reconcile_covers_drivers,
                                                reconcile_cost_of_project, reconcile_tax,
-                                               reconcile_capacity_unit)
+                                               reconcile_capacity_unit, tbc_pins, tbc_costs)
+    # A cost marked "To be confirmed" is held at 0 and every other asset where it is, so
+    # no guard scales the assets to fill the gap (the check line shows it instead). The
+    # client's own instruction cells win over the "where it is" part, never over the 0.
+    pins = {**tbc_pins(answers), **pins, **{c: 0 for c in tbc_costs(answers)}}
     if pins:
         # Every guard runs as before, but the cells the client's instruction set are put
         # back after EACH step, so the next guard works around the client's figures
@@ -1275,6 +1279,8 @@ def list_versions(project: Project = Depends(get_owned_project), db: Session = D
             "ai_calls": audit.get("ai_calls") or [],
             "changed_cells": audit.get("changed_cells") or {},
             "notes": audit.get("notes") or [],
+            # The instruction, point by point: done / partly / not done, with the reason.
+            "points": audit.get("points") or [],
             "based_on": audit.get("based_on"),
         })
     return {"versions": out}
@@ -1445,6 +1451,30 @@ def _no_falling_utilisation(answers: dict, changes: dict, audit: dict) -> dict:
 _WORD_ASK = re.compile(r"\bword\b|\bnarrative\b|\bdocx?\b|written report|\bpdf\b", re.I)
 
 
+def _checked_points(points: list, applied: dict, typed: set) -> list:
+    """The model's point-by-point account, checked against what was really applied.
+
+    The model says which cells carry each point; a point it calls done whose cells did not
+    reach the workbook is shown as not done (the list never claims what did not happen).
+    Applied cells are pinned, so the guard chain cannot undo them afterwards."""
+    out = []
+    for p in points or []:
+        p = dict(p)
+        cells = p.get("cells") or []
+        held = [c for c in cells if c in applied]
+        if p.get("status") in ("done", "partly") and not held:
+            mine = [c for c in cells if c in typed]
+            p["status"] = "not done"
+            p["reason"] = ("you typed this figure yourself on the review screen, so your "
+                           "figure was used" if mine else
+                           p.get("reason") or "no input figure was changed for this point")
+        elif p.get("status") == "done" and len(held) < len(cells):
+            p["status"] = "partly"
+        p["cells"] = held
+        out.append(p)
+    return out
+
+
 def _apply_excel_instruction(project: Project, answers: dict, req: GenerateRequest,
                              tpurpose: str, template: dict, audit: dict, _ai, _p) -> dict:
     """Carry the user's instruction into the WORKBOOK: one cell-fill-model call turns it
@@ -1466,9 +1496,9 @@ def _apply_excel_instruction(project: Project, answers: dict, req: GenerateReque
     _ai("Excel: instruction -> input cells (cell-fill model)")
     try:
         from services.template_model_service import apply_instructions_to_inputs
-        changes, note = apply_instructions_to_inputs(
+        changes, note, points = apply_instructions_to_inputs(
             _project_dict(project, answers), tpurpose, template["id"], answers, text,
-            keep_unchanged=True)
+            keep_unchanged=True, with_points=True)
     except Exception:
         logger.exception("generate: project=%s instruction -> input cells failed", project.id)
         audit["notes"].append("Excel: the instruction could not be applied to the workbook "
@@ -1494,6 +1524,7 @@ def _apply_excel_instruction(project: Project, answers: dict, req: GenerateReque
     if pins:
         answers[_PINNED_KEY] = pins
     answers[_EXCEL_APPLIED_KEY] = text
+    audit["points"] = _checked_points(points, changes, typed)
     if not any(c.get("by") == "instruction" for c in audit["changed_cells"].values()):
         audit["notes"].append("Excel: the instruction did not need any input figure to change.")
     if note:
@@ -1664,7 +1695,13 @@ def _run_generation(db: Session, project: Project, req: GenerateRequest, prog=No
         _sch = load_schema(tpurpose, template["id"]) or {}
         _schema_cells = {f"{g['sheet']}!{f['cell']}"
                          for g in _sch.get("groups", []) for f in g.get("fields", [])}
-        missing_cells = [c for c in _schema_cells if c not in answers]
+        # Optional inputs added later (promoter, bank, city, "to be confirmed") carry
+        # "backfill": false — an older report gets them only from the client
+        # (an instruction or the review screen), never from a fresh AI call of their own.
+        _no_backfill = {f"{g['sheet']}!{f['cell']}"
+                        for g in _sch.get("groups", []) for f in g.get("fields", [])
+                        if f.get("backfill") is False}
+        missing_cells = [c for c in _schema_cells if c not in answers and c not in _no_backfill]
         if targeted:
             # A cell the AI was already asked for and left blank (e.g. the unused rows of
             # the five target-market segments — the prompt tells it to leave them blank) is
